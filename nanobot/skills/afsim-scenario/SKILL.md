@@ -171,6 +171,42 @@ python3 scripts/validate_afsim.py --corpus DIR --explain SYN_002
 
 交接派发中断或生成失败时先查看已有会话／文件并澄清，不自动重复首轮。规划结构报告不等于真实想定 lint 或仿真结果，未执行的验证不得声明通过。
 
+### 编排模式与预算
+
+`afsim_agent_loop` 支持以下模式，只作用于结构化 COA 入口，不改变自然语言 → ScenarioIR 或通用 Agent 主循环：
+
+| mode | 行为 |
+| --- | --- |
+| `classic`（默认） | 原固定生成／静态验证／确定性修复流程，不调用模型 |
+| `react` | Thought → Action → Observation，依据真实反馈逐步选择工具 |
+| `self-ask` | 最多 3 个子问题，按依赖顺序回答后合成动作，拒绝循环或缺失依赖 |
+| `step-back` | 先抽象全局约束再行动，连续两周期无改善时重新抽象，不重置成果 |
+| `verify` | 根据 COA 独立列清单，再生成、实际验证、模型审查并修正；修改后重新审查 |
+| `breadth` | 每轮最多 3 个独立候选修复序列、每个最多 3 个动作，从同一已验证基线择优，不做树搜索 |
+| `auto` | 首轮自动选择一种允许策略，此后固定 |
+| `hybrid` | 每周期自动保持或切换策略，共享当前代码、验证、记忆及总预算 |
+
+固定策略只能使用指定的策略。auto/hybrid 使用 `allowed_strategies` 限制选择：默认五种模型策略，必须非空，按顺序去重，不含 classic/auto/hybrid。不预设混合模式的固定切换链，查看返回的 `strategy_history` 获取周期、策略、依据及是否切换。
+
+调用示例（密钥仅从 `DEEPSEEK_API_KEY` 环境变量读取）：
+
+```text
+afsim_agent_loop(coa_file_path="scenarios/<handoff_id>/coa.md", mode="self-ask")
+afsim_agent_loop(coa_file_path="scenarios/<handoff_id>/coa.md", mode="auto",
+  allowed_strategies=["react", "self-ask", "step-back"], max_llm_calls=20)
+afsim_agent_loop(coa_file_path="scenarios/<handoff_id>/coa.md", mode="hybrid",
+  allowed_strategies=["react", "verify", "breadth"], max_rounds=5,
+  max_llm_calls=20, breadth_width=3, max_tokens=4096, timeout_s=120)
+```
+
+`max_rounds=5` 在 classic 中为修复轮数，在模型模式中为决策周期数；`max_llm_calls=20` 是所有模型调用的共享总上限，路由、分解、回答、审查、候选和格式重试均计入。`breadth_width=3` 限定 1–3；`max_tokens=4096`、`timeout_s=120` 分别为每次调用的输出预算和超时。参数均须为正数（计数为整数）；`target_score=85` 为 0–100 整数，仍须错误数为零。格式错误最多额外重试一次并占预算；API 失败不静默回退。
+
+候选只能修复真实验证问题或做只读查询，不能覆盖来源 COA、实体、任务、坐标、仿真时长和已选执行范围。按动作及产物 hash 去重，优先错误更少、得分更高、改动更少，不优于基线则保留基线；只有采用分支的修复记忆会合并，未选分支不写长期记忆。生成使用工具预处理得到的完整来源，不能用模型自行编造的参数替代。
+
+成功必须当前非空代码已真实验证、达到目标分数且错误为零；代码改变立即使旧验证和审查失效。verify 还需当前版本审查通过，切换策略不能绕过已启用的审查要求。`verification_report.source=model_review` 是补充意见，不是仿真证据；审查未完成会标注 `review_unconfirmed`。输出始终为 `validation_scope=scenario_static_rules`、`runtime_verified=false`，不能据此声称已经通过 `mission.exe` 真机验证。
+
+预算／周期耗尽、提前 stop 或工具失败时，核对 `success`、`termination_reason`、`diagnostics`、`best_verified`，不要把失败自动改成成功或重启任务。classic 保留 `converged / rounds / history / score_trajectory`，模型模式保留 `trajectory / total_steps / reflections / memory_stats`；新增统一的 `requested_mode / selected_strategy / strategy_history / llm_calls / budget / verification_report`。长期记忆沿用 `~/.nanobot/afsim_memory.json`，每次运行仅持久化一次反思。
+
 ## 核心算法流程
 
 ```
@@ -458,6 +494,7 @@ scenario_validate(
 
 | 工具名 | 功能 | 算法核心 |
 |--------|------|----------|
+| `afsim_agent_loop` | COA → AFSIM 全流程自修正 | classic／五种模型策略／auto／hybrid，共享验证和预算 |
 | `coa_parse` | COA MD → 结构化 JSON | Markdown 表格解析 + 正则实体抽取 |
 | `template_match` | 实体 → AFSIM 模板 | 多维加权余弦相似度 + 约束满足 |
 | `coord_resolve` | 地理描述 → d:m:s 坐标 | WGS-84 Haversine/Vincenty + 多约束求解 |

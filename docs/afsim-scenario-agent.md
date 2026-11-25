@@ -5,7 +5,7 @@ ScenClaw 在 nanobot 之上增加了一套 AFSIM 想定生成工具，把作战�
 | 入口 | 输入 | 核心工具 | 是否需要大模型 |
 |---|---|---|---|
 | 自然语言 | 一段中文或英文的作战描述 | `nl_to_afsim` | 需要（DeepSeek 兼容接口） |
-| 结构化 COA | MissionOrch-LC 输出的 COA Markdown | `afsim_agent_loop` | `classic` 模式不需要，`react` 模式需要 |
+| 结构化 COA | MissionOrch-LC 输出的 COA Markdown | `afsim_agent_loop` | `classic` 不需要，其余模式需要（DeepSeek 兼容接口） |
 
 自然语言入口的流程是：大模型只负责把需求抽取成强类型的 `ScenarioIR`，每个候选 IR 都要经过 Pydantic schema、编译器能力白名单和 AFSIM 静态 lint 检查，报错回灌给模型做有限轮修复（extract → repair → refine）；最后由 AFSIM 想定编译器（AFSIM Scenario Compiler）渲染成 AFSIM 文本。修复发生在 IR 上，不直接修改生成的文本，所以同一份 IR 每次编译的结果逐字节一致。
 
@@ -143,12 +143,20 @@ repair、refine 和核对轮的对话里都带着上一版完整 IR，提示要�
 
 ## 6. COA Markdown 入口
 
-结构化 COA 走五步工具链：COA 解析 → 坐标解算（WGS-84）→ 模板匹配 → AFSIM 生成 → 四层验证（语法 / 语义 / 一致性 / 战术）。`afsim_agent_loop` 把这五步和自修正循环封装在一起，提供两种互相独立的模式：
+结构化 COA 走五步工具链：COA 解析 → 模板匹配 → 坐标解算（WGS-84）→ AFSIM 生成 → 四层静态验证（语法 / 语义 / 一致性 / 战术）。`afsim_agent_loop` 把预处理和自修正封装在一起；只扩展本工具，不改变通用 Agent 主循环或自然语言 → ScenarioIR 流水线。
 
-| 模式 | 机制 | 依赖 |
-|---|---|---|
-| `classic`（默认） | 错误依赖图 + 反向 PageRank 定位根因，修复策略库做确定性代码变换，每轮得分单调不降 | 不需要大模型 |
-| `react` | 大模型驱动的 Thought → Action → Observation 循环，配合 Reflexion 长短期记忆 | `DEEPSEEK_API_KEY`（未设置时直接报错）；运行中 API 调用失败会降级为固定流水线 |
+| 模式 | 机制 |
+|---|---|
+| `classic`（默认） | 原固定流水线：错误依赖图 + 反向 PageRank 定位根因，确定性修复；不调用大模型 |
+| `react` | Thought → Action → Observation，根据真实工具反馈逐步决策 |
+| `self-ask` | 拆解最多 3 个子问题，按依赖顺序回答，再合成动作；拒绝循环或不存在的依赖 |
+| `step-back` | 先提炼全局约束再执行动作，连续两周期无改善时重新抽象，保留成果 |
+| `verify` | 根据 COA 独立列检查项，再生成、真实静态验证、模型审查和修正；修改后需重新审查 |
+| `breadth` | 从同一已验证基线独立执行最多 3 个候选修复序列，每个最多 3 个动作；不是多层树搜索 |
+| `auto` | 首轮由模型在 `allowed_strategies` 中选择一次，此后固定 |
+| `hybrid` | 每个周期由模型保持或切换策略，共享代码、验证、记忆和预算，不预设切换链 |
+
+五种固定模型策略只能使用所指定策略；其余模型模式需要 `DEEPSEEK_API_KEY`。API 失败会明确返回错误并保留已有产物，不静默降级。密钥通过环境变量传入，不放入工具参数或轨迹。
 
 ```python
 import asyncio, json
@@ -156,7 +164,7 @@ from nanobot.agent.tools.afsim_agent_loop import AFSIMAgentLoopTool
 
 raw = asyncio.run(AFSIMAgentLoopTool().execute(
     coa_file_path="nanobot/skills/afsim-scenario/examples/simplified_sead.md",
-    mode="classic",      # 或 "react"
+    mode="react",        # 固定策略；省略 mode 则使用 classic
     max_rounds=5,
     target_score=85,
 ))
@@ -165,7 +173,44 @@ print(result["final_score"], result["score_trajectory"])
 open("sead.txt", "w", encoding="utf-8").write(result["scenario_code"])
 ```
 
-示例 COA 见 `nanobot/skills/afsim-scenario/examples/`。`react` 模式的长期记忆保存在 `~/.nanobot/afsim_memory.json`。`react` 模式额外返回 `trajectory` 和 `memory_stats`，`classic` 模式返回 `rounds` 和 `score_trajectory`，两者可直接用于对比实验。
+自动选型或动态混合只需更换参数：
+
+```python
+common = {"coa_file_path": "nanobot/skills/afsim-scenario/examples/simplified_sead.md"}
+
+# 首轮选定一种策略，此后不切换
+raw = asyncio.run(AFSIMAgentLoopTool().execute(
+    **common, mode="auto", allowed_strategies=["react", "self-ask", "step-back"],
+    max_llm_calls=20,
+))
+
+# 模型在运行中自行决定保持或切换
+raw = asyncio.run(AFSIMAgentLoopTool().execute(
+    **common, mode="hybrid", allowed_strategies=["react", "verify", "breadth"],
+    max_rounds=5, max_llm_calls=20, breadth_width=3, max_tokens=4096, timeout_s=120,
+))
+result = json.loads(raw)
+print(result["success"], result["termination_reason"], result["llm_calls"])
+print(result["strategy_history"])
+```
+
+| 参数 | 约束与默认值 |
+|---|---|
+| `allowed_strategies` | 仅限制 auto/hybrid；默认五种模型策略，非空，按原顺序去重；不能包含 classic/auto/hybrid |
+| `max_rounds` | 正整数，默认 5；classic 表示修复轮数，模型模式表示决策周期数 |
+| `max_llm_calls` | 正整数，默认 20；路由、分解、回答、审查、候选决策及格式重试共用一个总预算 |
+| `breadth_width` | 1–3，默认 3；每轮最多候选数 |
+| `max_tokens` | 正整数，默认 4096；单次模型输出预算 |
+| `timeout_s` | 有限正数，默认 120；单次模型调用超时（秒） |
+| `target_score` | 0–100 的整数，默认 85；仍必须错误数为零 |
+
+每次模型调用只尝试一次 HTTP 请求；格式错误最多额外重试一次，也占总预算。预算或周期耗尽、模型提前 stop、工具/API 失败均不能当作成功；查看 `termination_reason`、`diagnostics` 和 `best_verified`。
+
+breadth 按动作序列和产物 hash 去重，依次按错误更少、得分更高、改动更少择优；不优于基线就保留基线。候选不能覆盖来源 COA、实体、任务、坐标及执行范围；只有被采用分支的修复记录进入长期记忆。所有模型模式沿用 `~/.nanobot/afsim_memory.json`，每次运行仅持久化一次反思。
+
+成功要求非空当前产物已被真实静态验证、达到目标分数且错误为零。verify 还要求当前版本独立审查通过；代码变更会使旧验证和审查失效，切换策略也不能绕过已经启用的审查要求。`verification_report` 的 `source=model_review` 只是补充意见，不是 AFSIM 仿真结果；未完成会标注 `review_unconfirmed`。输出始终为 `validation_scope=scenario_static_rules`、`runtime_verified=false`，需自行用 `mission.exe` 实跑确认。
+
+保留 classic 的 `converged / rounds / history / score_trajectory`，以及 react 的 `success / total_steps / trajectory / reflections / memory_stats`。各模式统一返回 `requested_mode`、`selected_strategy`、`strategy_history`（周期、策略、理由、是否切换）、`termination_reason`、`llm_calls`、`budget` 和 `verification_report`。
 
 ## 7. 工具一览
 
@@ -174,7 +219,7 @@ open("sead.txt", "w", encoding="utf-8").write(result["scenario_code"])
 | `nl_to_afsim` | 自然语言 → AFSIM 想定项目（端到端） |
 | `nl_scenario_plan` | 自然语言 → ScenarioIR |
 | `scenario_compile` | AFSIM 想定编译器：ScenarioIR → AFSIM 文本（同一 IR 输出一致，不调用大模型） |
-| `afsim_agent_loop` | COA Markdown → AFSIM，带自修正循环（classic / react） |
+| `afsim_agent_loop` | COA Markdown → AFSIM，classic、五种模型策略、auto 单次选型或 hybrid 动态混合 |
 | `coa_parse` | 解析 COA Markdown |
 | `coord_resolve` | 地理参照解算为 WGS-84 坐标 |
 | `template_match` | 实体与平台模板的多维加权匹配 |
@@ -215,8 +260,12 @@ open("sead.txt", "w", encoding="utf-8").write(result["scenario_code"])
 ## 10. 测试与基准
 
 ```bash
-# 离线单元/回归测试 (不调用大模型)
-.venv/bin/python -m pytest -q tests/tools/test_afsim_*.py tests/tools/test_nl_scenario_*.py
+# 多策略专项测试：假 LLM 和受控工具，不读密钥，禁止网络
+.venv/bin/python -m pytest -q tests/tools/test_afsim_orchestrator.py
+
+# 相关回归；排除已知 Mock 漂移、会误请求真实 API 的用例
+.venv/bin/python -m pytest -q tests/tools/test_afsim_*.py tests/tools/test_nl_scenario_*.py \
+  -k "not test_deepseek_client_sends_reasoning_effort_only_when_set"
 
 # 端到端 smoke: 收敛性、lint/验证器、重复编译确定性
 .venv/bin/python scripts/smoke_nl_to_afsim.py --keep
@@ -225,4 +274,25 @@ open("sead.txt", "w", encoding="utf-8").write(result["scenario_code"])
 .venv/bin/python scripts/bench_nl_generality.py --workers 4 --out bench_result.json
 ```
 
-`tests/tools/test_afsim_scenario_regression.py` 中依赖真实 AFSIM 语料的用例在语料目录不存在时自动跳过。
+Windows 下将命令中的 `.venv/bin/python` 换为 `.venv\Scripts\python.exe`。后两条 smoke/基准命令会调用真实 API，不属于默认离线测试。`tests/tools/test_afsim_scenario_regression.py` 中依赖真实 AFSIM 语料的用例在语料目录不存在时自动跳过；Windows 缺少 symlink 权限时，项目输出安全测试可能出现既有权限失败，需单独报告。
+
+### 多策略真实 API 小样本实测（2026-11-25）
+
+使用 `deepseek-flash`、`simplified_sead.md`，每例限制 `max_rounds=4`、`max_llm_calls=8`、`max_tokens=4096`、`timeout_s=90`、`breadth_width=3`、`target_score=85`。隔离长期记忆，使用真实生成器、静态验证器和确定性修复库；只对受控故障例的生成结果追加两个多余结束标记，不修改 COA。两组共 40 次真实 HTTP 调用，不包含 `mission.exe` 仿真。
+
+| 正常样例模式 | 模型调用 | 耗时（秒） | 实际结果 |
+|---|---:|---:|---|
+| classic | 0 | 0.34 | 成功，静态 100 分 / 0 错误 |
+| react | 2 | 5.56 | 成功，静态 100 分 / 0 错误 |
+| self-ask | 5 | 51.31 | 成功，静态 100 分 / 0 错误 |
+| step-back | 4 | 18.25 | 成功；原则数量超限后格式重试一次 |
+| verify | 6 | 88.98 | `format_error`；清单超限、审查输出截断及修复动作违规，审查未确认 |
+| breadth | 0 | 0.31 | 基线已满足静态目标，直接成功；未实际搜索候选 |
+| auto | 3 | 8.45 | 首轮选择 react，此后固定；静态成功 |
+| hybrid | 8 | 70.59 | react → verify → react；修复字段违规后 `budget_exhausted`，审查未确认 |
+
+正常样例 6/8 成功，所有成功产物均另行静态复验为 100 分、0 错误。verify/hybrid 即使静态满分，也没有绕过未通过的来源一致性审查；模型提到坐标、阶段与任务实现等疑点，审查意见仍需人工核实，不能当成仿真结论。
+
+受控故障基线为 80 分、2 条真实 `SYN_001` 错误：breadth 两次输出含禁止动作的候选，2 次调用后 `format_error`，没有候选被执行；verify 两次未返回顶层检查清单，生成前即 `format_error`；hybrid 在 8 次调用中由 react 切换到 breadth，实际修复一条错误、提高到 90 分 / 1 错误，但候选格式违规后预算耗尽。该组 0/3 成功。
+
+这些是单样本、有限预算结果，不是策略成功率基准。当前 verify/breadth/hybrid 在上述实测中未完成故障修复；提示词协议遵循和来源一致性修复能力仍有限，不能据离线测试通过或静态满分声称全部模式真实跑通。

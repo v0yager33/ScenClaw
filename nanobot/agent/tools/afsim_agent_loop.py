@@ -858,9 +858,8 @@ class AFSIMAgentLoopTool(Tool):
     → afsim_generate → scenario_validate 的完整循环，并加入错误依赖图
     驱动的多轮自修正。
 
-    支持两种模式:
-      1. classic  (默认): 固定流水线 Agent Loop (ErrorDependencyGraph + PageRank)
-      2. react:           ReAct 引擎 (LLM 自主决策 + Reflexion 记忆)
+    支持 classic（默认）及 react/self-ask/step-back/verify/breadth。
+    auto 首轮选定策略；hybrid 按实际状态动态切换，共享产物、验证、记忆和预算。
     """
 
     _scopes = {"core", "subagent"}
@@ -872,11 +871,9 @@ class AFSIMAgentLoopTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Full COA→AFSIM pipeline with multi-round self-correction. "
-            "Parses COA, matches templates, resolves coordinates, generates "
-            "AFSIM code, then iteratively fixes errors using an error "
-            "dependency graph (PageRank root cause analysis) until convergence. "
-            "Returns final code, score trajectory, and fix history."
+            "COA→AFSIM 编排与自修正。支持 classic、react、self-ask、step-back、"
+            "verify、breadth；auto 由模型选择一种策略，hybrid 按当前问题动态切换。"
+            "模型策略共享产物、真实验证、记忆和调用预算；返回策略选择与切换记录。"
         )
 
     @property
@@ -906,34 +903,69 @@ class AFSIMAgentLoopTool(Tool):
                 },
                 "max_rounds": {
                     "type": "integer",
-                    "description": "Max correction rounds. Default: 5.",
+                    "minimum": 1,
+                    "default": 5,
+                    "description": "classic 修复轮数；模型模式决策周期上限。默认 5。",
                 },
                 "target_score": {
                     "type": "integer",
-                    "description": "Target validation score (0-100). Default: 85.",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "default": 85,
+                    "description": "目标静态验证分数（0–100），默认 85。",
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["classic", "react"],
-                    "description": "Agent mode: 'classic' (fixed pipeline) or 'react' (LLM-driven ReAct + Reflexion memory). Default: 'classic'.",
+                    "enum": ["classic", "react", "self-ask", "step-back", "verify", "breadth", "auto", "hybrid"],
+                    "default": "classic",
+                    "description": "固定策略、auto 单次自动选型，或 hybrid 动态混合。默认 classic。",
+                },
+                "allowed_strategies": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["react", "self-ask", "step-back", "verify", "breadth"]},
+                    "minItems": 1,
+                    "description": "auto/hybrid 可选策略，默认全部五种；按原顺序去重。",
+                },
+                "max_llm_calls": {
+                    "type": "integer", "minimum": 1, "default": 20,
+                    "description": "总模型调用预算，包含路由、审查及格式重试。",
+                },
+                "breadth_width": {
+                    "type": "integer", "minimum": 1, "maximum": 3, "default": 3,
+                    "description": "breadth 每轮最大候选数量（1–3）。",
+                },
+                "max_tokens": {
+                    "type": "integer", "minimum": 1, "default": 4096,
+                    "description": "单次模型输出 token 预算。",
+                },
+                "timeout_s": {
+                    "type": "number", "exclusiveMinimum": 0, "default": 120,
+                    "description": "单次模型调用超时秒数。",
                 },
                 "api_key": {
                     "type": "string",
-                    "description": "DeepSeek API key (required for react mode).",
+                    "description": "兼容显式传入；优先使用 DEEPSEEK_API_KEY 环境变量以避免密钥进入工具参数。",
                 },
             },
             "required": ["coa_file_path"],
         }
 
     async def execute(self, **kwargs: Any) -> str:
+        from nanobot.agent.tools._afsim_orchestrator import OrchestrationOptions
+
+        try:
+            options = OrchestrationOptions.from_kwargs(kwargs)
+        except ValueError as exc:
+            return json.dumps({"success": False, "termination_reason": "invalid_params",
+                               "error": str(exc), "llm_calls": 0}, ensure_ascii=False)
         try:
             coa_path = kwargs["coa_file_path"]
             center_lat = float(kwargs.get("center_lat", 27.5))
             center_lon = float(kwargs.get("center_lon", 122.5))
             scenario_name = kwargs.get("scenario_name", "generated_scenario")
-            max_rounds = int(kwargs.get("max_rounds", 5))
-            target_score = int(kwargs.get("target_score", 85))
-            mode = kwargs.get("mode", "classic")
+            max_rounds = options.max_rounds
+            target_score = options.target_score
+            mode = options.mode
 
             # 延迟导入工具 (避免循环依赖)
             from nanobot.agent.tools.coa_parser_tool import COAParseTool
@@ -1014,7 +1046,7 @@ class AFSIMAgentLoopTool(Tool):
                     return {"score": 0, "issues": [], "summary": {"errors": 1, "warnings": 0}}
 
             # ── 模式选择 ──
-            if mode == "react":
+            if mode != "classic":
                 return await self._run_react(
                     kwargs, coa_data, coords, matches, scenario_name,
                     target_score, generate_fn, validate_fn,
@@ -1036,6 +1068,16 @@ class AFSIMAgentLoopTool(Tool):
             # 构造输出
             output = {
                 "mode": "classic",
+                "requested_mode": "classic",
+                "selected_strategy": "classic",
+                "strategy_history": [],
+                "success": bool(result.final_code.strip()) and result.final_score >= target_score and result.final_errors == 0,
+                "termination_reason": "success" if result.final_code.strip() and result.final_score >= target_score and result.final_errors == 0 else "not_converged",
+                "llm_calls": 0,
+                "budget": {"max_llm_calls": options.max_llm_calls, "remaining_llm_calls": options.max_llm_calls},
+                "verification_report": {},
+                "validation_scope": "scenario_static_rules",
+                "runtime_verified": False,
                 "scenario_code": result.final_code,
                 "scenario_name": scenario_name,
                 "final_score": result.final_score,
@@ -1077,8 +1119,10 @@ class AFSIMAgentLoopTool(Tool):
     ) -> str:
         """ReAct 模式: LLM 驱动的自主决策 + Reflexion 记忆。"""
         from pathlib import Path as _Path
+
+        from nanobot.agent.tools._afsim_orchestrator import AfsimOrchestrator, OrchestrationOptions
         from nanobot.agent.tools.memory_store import MemoryStore
-        from nanobot.agent.tools.react_engine import DeepSeekClient, ReActEngine
+        from nanobot.agent.tools.react_engine import DeepSeekClient
 
         api_key = kwargs.get("api_key", "")
 
@@ -1088,9 +1132,11 @@ class AFSIMAgentLoopTool(Tool):
 
         # 初始化 LLM 客户端 (未显式传 api_key 时回落到 DEEPSEEK_API_KEY)
         try:
-            llm = DeepSeekClient(api_key=api_key)
+            options = OrchestrationOptions.from_kwargs(kwargs)
+            llm = DeepSeekClient(api_key=api_key, timeout=options.timeout_s, max_retries=1)
         except ValueError as exc:
-            return f"Error: {exc}"
+            return json.dumps({"success": False, "termination_reason": "llm_error",
+                               "error": str(exc), "llm_calls": 0}, ensure_ascii=False)
 
         # 修复策略库 (供 fix 工具使用)
         fix_library = FixStrategyLibrary()
@@ -1115,13 +1161,7 @@ class AFSIMAgentLoopTool(Tool):
         }
 
         # 初始化 ReAct 引擎
-        engine = ReActEngine(
-            llm_client=llm,
-            tools=tools,
-            memory=memory,
-            max_steps=kwargs.get("max_rounds", 15),
-            target_score=target_score,
-        )
+        engine = AfsimOrchestrator(llm=llm, tools=tools, memory=memory, options=options)
 
         # 运行 ReAct 循环
         task = f"Generate AFSIM scenario code from COA: {scenario_name}"
@@ -1139,28 +1179,7 @@ class AFSIMAgentLoopTool(Tool):
         )
 
         # 构造输出
-        output = {
-            "mode": "react",
-            "scenario_code": result.final_code,
-            "scenario_name": scenario_name,
-            "final_score": result.final_score,
-            "final_errors": result.final_errors,
-            "success": result.success,
-            "total_steps": result.total_steps,
-            "trajectory": [
-                {
-                    "step": s.step,
-                    "thought": s.thought,
-                    "action": s.action,
-                    "observation": s.observation[:200],
-                }
-                for s in result.trajectory
-            ],
-            "reflections": result.reflections,
-            "memory_stats": memory.get_stats(),
-        }
-
-        return json.dumps(output, ensure_ascii=False, indent=2)
+        return json.dumps(result, ensure_ascii=False, indent=2)
 
 
 # ═══════════════════════════════════════════════════════
