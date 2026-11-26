@@ -1,27 +1,13 @@
-"""自然语言 → ScenarioIR → AFSIM 想定文件。
+"""nanobot 自然语言想定生成入口，保留默认链路并提供可选代码后端。
 
-这是 nanobot 把"人话规划"变成可执行想定的入口。设计上刻意把不确定性和确定性
-切开:
+ir_compile (默认): 自然语言 → LLM ScenarioIR → 确定性编译与静态校验。
+llm_direct: 自然语言 → LLM AFSIM → 代码级 ReAct 校验/修复。
+llm_from_ir: 自然语言 → LLM ScenarioIR → LLM AFSIM → 代码级 ReAct。
 
-    自然语言规划
-        │  ← LLM 只做这一步 (语义抽取), 输出强类型 ScenarioIR JSON
-        ▼
-    ScenarioIR  ──► Pydantic 校验 + 能力白名单
-        │  ← 这一步之后完全确定性, 不再调用大模型
-        ▼
-    AFSIM 文本  ──► lint + 四层验证
-        │
-        ▼
-    想定文件 (.txt)
-
-为什么不让 LLM 直接写 AFSIM 文本: AFSIM 语法细节多 (块配对、单位、d:m:s 坐标、
-定义 vs 引用), 让模型直接生成会产生大量语法级幻觉, 而且同一段自然语言两次生成
-结果不一致, 无法复现。改成让模型只填一份 schema 受约束的 IR, 语法正确性由模板
-渲染保证 —— 模型可能"想错"(战术不合理), 但不会"写错"(语法不合法)。
-
-修复循环也放在 IR 层而不是文本层: 校验/编译/lint 的报错回灌给模型去改 IR,
-而不是用正则去补 ``end_platform``。文本层补丁能把分数改好看, 却治不了根因,
-还容易把本来正确的代码改坏。
+LLM 后端不调用编译器或模板，输入规格只读，所有代码修订由模型提出。
+只有调用方显式 runtime_validate=true 才运行宿主配置的 mission；运行错误
+和事件契约反馈给模型，修改后旧哈希的验证结果立即失效。没有运行验证时
+绝不把静态通过报告成仿真已通过。原有 NLScenarioPlan/ScenarioCompile 行为不变。
 """
 
 from __future__ import annotations
@@ -169,7 +155,8 @@ _IR_SHAPE = """{
       "frame_time_s": 1.0,
       "maximum_range_m": 150000.0,
       "reports_location": true,
-      "ignore_same_side": true
+      "ignore_same_side": true,
+      "radar": null
     }
   ],
   "platforms": [
@@ -321,6 +308,18 @@ _REQUIREMENT_CHECKS_PROMPT = f"""你是作战想定需求的条款抽取器。�
 示例: {{"checks": [{{"kind": "fire_window", "shooters": ["blue_reserve_*"], "start_s": 540, "end_s": 900, "quote": "预备队在 540-900 s 内发射"}}, {{"kind": "reach_area", "platforms": ["blue_strike_1", "blue_strike_2"], "lat_min": 27.3, "lat_max": 27.7, "lon_min": 122.8, "start_s": 900, "end_s": 1200, "quote": "突击编队 900-1200 s 越过 122.8°E"}}]}}"""
 
 
+_RF_SENSOR_RULES = """
+**真实射频雷达**: 用户要求 WSF_RADAR_SENSOR 时必须用该类型，不得用几何传感器替代。
+此类型的 sensors[].radar 必须包含显式标量射频数据:
+{"frequency_hz": 3000000000, "power_w": 1000, "tx_antenna_gain_db": 10,
+ "rx_antenna_gain_db": 10, "noise_power_w": 1e-13}。
+频率、功率和噪声功率必须为严格正数；增益单位 dB。上述数值仅示范测试字段格式，
+实际数值沿用用户需求，缺失时把所选测试假设如实写入 assumptions。
+编译器会渲染真实 transmitter/receiver 和均匀天线方向图；不模拟杂波、多普勒或复杂方向图。
+使用 WSF_GEOMETRIC_SENSOR 时 radar 必须为 null 或省略，不能给几何替身套上射频字段。
+"""
+
+
 def _build_system_prompt(registry: CapabilityRegistry) -> str:
     sensors = _enabled_symbols(registry, CapabilityKind.SENSOR_TYPE)
     movers = _enabled_symbols(registry, CapabilityKind.MOVER_TYPE)
@@ -328,6 +327,7 @@ def _build_system_prompt(registry: CapabilityRegistry) -> str:
     events = _enabled_symbols(registry, CapabilityKind.EVENT_TYPE)
     sentinel = _OUT_OF_SCOPE_SENTINEL
     engagement_rules = _IMPLICIT_ENGAGEMENT_RULES if "WSF_IMPLICIT_WEAPON" in weapons else ""
+    radar_rules = _RF_SENSOR_RULES if "WSF_RADAR_SENSOR" in sensors else ""
 
     return f"""你是 AFSIM 想定生成链路的语义抽取前端。任务: 把用户的自然语言作战规划
 转成一份严格符合 ScenarioIR schema 的 JSON。
@@ -371,6 +371,7 @@ ScenarioIR 结构 (注释仅供理解, 输出时不要带注释):
 要么把 maximum_range_m 设得足够大。射程 150 km 却让目标停在 400 km 外,
 断言永远不会触发, 任务目标也就永远达不成。
 {engagement_rules}
+{radar_rules}
 建模要求:
 - 把规划里出现的每一方兵力都建成平台; 数量词 (如"4架J-16") 展开成 4 个独立平台,
   platform_id 用 blue_j16_1 ... blue_j16_4 这种可读命名。
@@ -452,12 +453,12 @@ _GAP_RULES: tuple[tuple[tuple[str, ...], CapabilityGap], ...] = (
         ),
     ),
     (
-        ("波段", "峰值功率", "天线增益", "rcs", "平方米", "雷达方程", "噪声系数", "脉冲"),
+        ("rcs", "平方米", "天线方向图", "多普勒", "杂波", "脉冲压缩", "噪声系数"),
         CapabilityGap(
             topic="雷达方程级建模",
             matched=(),
-            why="WSF_RADAR_SENSOR 与 radar_signature 未放行; 几何传感器只有 maximum_range, 无功率/增益/RCS",
-            workaround="给定的雷达参数会被折算成一个等效最大探测距离, 细节丢失",
+            why="已支持标量频率/发射功率/均匀天线增益/接收噪声；尚无可配置目标RCS、复杂方向图、杂波与多普勒字段",
+            workaround="仅生成标量 WSF_RADAR_SENSOR，平台使用固定共享雷达签名；这些细节不能被当成已实现",
         ),
     ),
     (
@@ -2653,9 +2654,19 @@ class ScenarioCompileTool(Tool):
 
 
 class NLToAfsimTool(Tool):
-    """端到端: 自然语言规划 → 可执行 AFSIM 想定文件。"""
+    """端到端: 兼容确定性 IR 编译与可选模型代码级 ReAct。"""
 
     _scopes = {"core", "subagent"}
+
+    def __init__(self, workspace: Path | None = None, exec_tool: Any = None):
+        self._workspace = workspace
+        self._exec_tool = exec_tool
+
+    @classmethod
+    def create(cls, ctx: Any) -> Tool:
+        from nanobot.agent.tools.shell import ExecTool
+
+        return cls(workspace=Path(ctx.workspace), exec_tool=ExecTool.create(ctx))
 
     @property
     def name(self) -> str:
@@ -2665,12 +2676,17 @@ class NLToAfsimTool(Tool):
     def description(self) -> str:
         return (
             "End-to-end pipeline turning a natural-language operational plan into an "
-            "AFSIM 2.9 scenario file: LLM semantic extraction into a typed ScenarioIR, "
+            "AFSIM 2.9 scenario file. Default ir_compile: LLM semantic extraction into a typed ScenarioIR, "
             "bounded IR-level self-repair driven by schema/capability/lint errors, then "
             "deterministic template rendering into AFSIM text. Self-correction happens "
             "on the IR, never by patching generated text. Both the single file and "
             "the complete include project are statically validated before writing. Returns the scenario code, "
-            "validator score and the full repair trace."
+            "validator score and the full repair trace. Optional generation_mode=llm_direct "
+            "lets the model author AFSIM directly from natural language; llm_from_ir extracts "
+            "a typed specification then lets the model author AFSIM (no template rendering). "
+            "These modes use code-level ReAct with exact model edits and hash-bound validation. "
+            "runtime_validate=true authorizes mission execution and runtime-feedback repair; "
+            "AFSIM_MISSION_EXE must be set by the host. No RAG or upstream planner calls."
         )
 
     @property
@@ -2688,7 +2704,26 @@ class NLToAfsimTool(Tool):
                 },
                 "output_path": {
                     "type": "string",
-                    "description": "Where to write the generated AFSIM scenario (.txt).",
+                    "description": "IR compile: project destination; LLM modes: parent directory for an immutable versioned run.",
+                },
+                "generation_mode": {
+                    "type": "string", "enum": ["ir_compile", "llm_direct", "llm_from_ir"],
+                    "description": "Default ir_compile preserves deterministic rendering. LLM modes author actual AFSIM code and repair it with ReAct.",
+                },
+                "runtime_validate": {
+                    "type": "boolean", "description": "Authorize real mission execution in LLM modes. Default false; host sets AFSIM_MISSION_EXE.",
+                },
+                "max_codegen_steps": {
+                    "type": "integer", "minimum": 1, "maximum": 32,
+                    "description": "Model action budget for code-level ReAct. Default 12.",
+                },
+                "runtime_timeout_s": {
+                    "type": "integer", "minimum": 1, "maximum": 600,
+                    "description": "Per-run wall timeout in LLM modes. Default 30 seconds.",
+                },
+                "acceptance_json": {
+                    "type": "string",
+                    "description": "Optional read-only JSON acceptance contract: expected_platforms {id:side}, minimum_observers, event_assertions [{event_type,source_platform,target_platform,minimum_count}]. Never model-editable.",
                 },
                 "center_lat": {
                     "type": "number",
@@ -2721,6 +2756,16 @@ class NLToAfsimTool(Tool):
             request = (kwargs.get("request") or "").strip()
             if not request:
                 return "Error: 'request' must not be empty."
+
+            mode = kwargs.get("generation_mode", "ir_compile")
+            if mode not in {"ir_compile", "llm_direct", "llm_from_ir"}:
+                return json.dumps({"success": False, "reason": "unknown_generation_mode"})
+            if mode != "ir_compile":
+                import asyncio
+
+                return await asyncio.to_thread(_run_model_codegen, self, kwargs)
+            if kwargs.get("runtime_validate", False):
+                return json.dumps({"success": False, "reason": "runtime_validate requires an LLM code generation mode"})
 
             planner = _make_planner(kwargs)
             result = planner.plan(request, _collect_hints(kwargs))
@@ -2791,6 +2836,103 @@ class NLToAfsimTool(Tool):
             )
         except Exception as exc:
             return f"Error in nl_to_afsim: {exc}"
+
+
+def _run_model_codegen(tool: NLToAfsimTool, kwargs: dict[str, Any]) -> str:
+    """Route optional backends without touching the legacy IR compiler path."""
+    import os
+    from uuid import uuid4
+
+    from nanobot.afsim.code_react import AfsimCodeReAct, extract_scenario_ir
+    from nanobot.agent.tools.path_utils import resolve_workspace_path
+    from nanobot.security.workspace_access import current_tool_workspace
+
+    mode = kwargs["generation_mode"]
+    root = None
+    try:
+        policy = tool._exec_tool
+        access = current_tool_workspace(
+            tool._workspace,
+            restrict_to_workspace=bool(policy and policy.restrict_to_workspace),
+            sandbox_restricts_workspace=bool(policy and policy.sandbox),
+        )
+        parent = resolve_workspace_path(
+            str(kwargs.get("output_path") or "afsim_codegen"),
+            access.project_path, access.allowed_root,
+        )
+        if parent.suffix.lower() == ".txt":
+            parent = parent.with_suffix("")
+        acceptance = json.loads(kwargs.get("acceptance_json") or "{}")
+        if not isinstance(acceptance, dict) or set(acceptance) - {"expected_platforms", "minimum_observers", "event_assertions"}:
+            raise ValueError("Invalid acceptance contract fields")
+        roster = acceptance.get("expected_platforms", {})
+        if not isinstance(roster, dict) or any(not isinstance(pid, str) or side not in {"blue", "red", "neutral"} for pid, side in roster.items()):
+            raise ValueError("expected_platforms must map platform ids to blue/red/neutral")
+        minimum = acceptance.get("minimum_observers", 0)
+        if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 0:
+            raise ValueError("minimum_observers must be a nonnegative integer")
+        assertions = acceptance.get("event_assertions", [])
+        if not isinstance(assertions, list):
+            raise ValueError("event_assertions must be a list")
+        for assertion in assertions:
+            if (not isinstance(assertion, dict) or not isinstance(assertion.get("event_type"), str)
+                    or not re.fullmatch(r"[A-Z][A-Z0-9_]+", assertion["event_type"])
+                    or set(assertion) - {"event_type", "source_platform", "target_platform", "minimum_count"}
+                    or any(assertion.get(key) is not None and not isinstance(assertion[key], str)
+                           for key in ("source_platform", "target_platform"))
+                    or not isinstance(assertion.get("minimum_count", 1), int)
+                    or isinstance(assertion.get("minimum_count", 1), bool)
+                    or assertion.get("minimum_count", 1) < 1):
+                raise ValueError("Invalid event assertion")
+        if kwargs.get("runtime_validate", False) and not os.environ.get("AFSIM_MISSION_EXE"):
+            return json.dumps({"success": False, "runtime_verified": False,
+                               "generation_mode": mode, "reason": "Set host AFSIM_MISSION_EXE for runtime validation"})
+        parent.mkdir(parents=True, exist_ok=True)
+        root = parent / f"codegen_{uuid4().hex[:12]}"
+        llm = _make_llm(kwargs)
+        request = kwargs["request"].strip()
+        hints = _collect_hints(kwargs)
+        max_tokens = int(kwargs.get("max_tokens") or 8192)
+        ir_stage = None
+        if mode == "llm_from_ir":
+            ir_stage = extract_scenario_ir(llm, request, hints,
+                                          max_rounds=int(kwargs.get("max_repair_rounds", 3)),
+                                          max_tokens=max_tokens, acceptance=acceptance)
+            if not ir_stage["success"]:
+                failure = {"success": False, "generation_mode": mode, "runtime_verified": False,
+                           "ir_stage": ir_stage}
+                root.mkdir()
+                (root / "result.json").write_text(json.dumps(failure, ensure_ascii=False, indent=2), encoding="utf-8")
+                return json.dumps(failure, ensure_ascii=False)
+        result = AfsimCodeReAct(
+            llm, root, runtime_validate=bool(kwargs.get("runtime_validate", False)),
+            max_steps=int(kwargs.get("max_codegen_steps", 12)), max_tokens=max_tokens,
+            runtime_timeout_s=int(kwargs.get("runtime_timeout_s", 30)), exec_tool=policy,
+        ).run(request, hints, scenario_ir=ir_stage["scenario_ir"] if ir_stage else None,
+              acceptance=acceptance)
+        result["generation_mode"] = mode
+        if ir_stage:
+            result["ir_stage"] = ir_stage
+            result["llm_calls"] += len(ir_stage["trace"])
+        (root / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not kwargs.get("include_code", True):
+            result.pop("afsim_code", None)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        # Never echo API exception text/headers/credentials in tool responses.
+        detail = str(exc)[:600] if isinstance(exc, (ValueError, PermissionError)) else type(exc).__name__
+        for secret in (kwargs.get("api_key"), os.environ.get("DEEPSEEK_API_KEY")):
+            if secret:
+                detail = detail.replace(secret, "[REDACTED]")
+        failure = {"success": False, "runtime_verified": False, "generation_mode": mode,
+                   "reason": "codegen_error", "error_type": type(exc).__name__, "error": detail}
+        if root is not None:
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+                (root / "result.json").write_text(json.dumps(failure, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError:
+                pass  # The response still reports the original failure; no alternate path.
+        return json.dumps(failure, ensure_ascii=False)
 
 
 def _collect_hints(kwargs: dict[str, Any]) -> dict[str, Any]:

@@ -191,7 +191,7 @@ def test_verified_only_scenario_reports_no_unverified() -> None:
         ("用ESM侦收定位辐射源", "ESM 无源侦收"),
         ("通过Link-16分发航迹给战斗机", "通信/数据链"),
         ("要求能看到拦截弹的飞行轨迹和命中判定", "导弹飞行与制导"),
-        ("雷达工作在S波段峰值功率100千瓦天线增益35dB", "雷达方程级建模"),
+        ("雷达使用复杂天线方向图并考虑多普勒与杂波", "雷达方程级建模"),
         ("侦察卫星在500公里轨道上过境", "空间轨道运动"),
         ("潜艇用声呐搜索目标", "水声探测"),
         ("平台按行为树自主决策", "自主决策/行为树"),
@@ -201,6 +201,10 @@ def test_verified_only_scenario_reports_no_unverified() -> None:
 def test_capability_gap_is_detected(request_text: str, expected_topic: str) -> None:
     topics = {gap.topic for gap in detect_capability_gaps(request_text)}
     assert expected_topic in topics
+
+
+def test_supported_scalar_rf_request_reports_no_gap() -> None:
+    assert detect_capability_gaps("WSF_RADAR_SENSOR 频率3GHz峰值功率1000W天线增益10dB接收噪声功率1e-13W") == []
 
 
 def test_plain_air_request_reports_no_gap() -> None:

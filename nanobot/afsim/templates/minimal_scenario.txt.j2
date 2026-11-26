@@ -7,21 +7,7 @@ radar_signature 10dB_FuzzBall WSF_RADAR_SIGNATURE
 end_radar_signature
 
 {% for sensor in scenario.sensors %}
-sensor {{ sensor.sensor_type_id }} {{ sensor.base_type }}
-   mode_template
-      frame_time {{ sensor.frame_time_s | number }} sec
-{% if sensor.reports_location %}
-      reports_location
-{% endif %}
-   end_mode_template
-   mode {{ sensor.mode_name }}
-      maximum_range {{ sensor.maximum_range_m | number }} m
-   end_mode
-{% if sensor.ignore_same_side %}
-   ignore_same_side
-{% endif %}
-end_sensor
-
+{{ sensor | sensor_definition }}
 {% endfor %}
 {% if has_weapons %}
 weapon_effects AUTO_ENGAGEMENT_EFFECT WSF_SPHERICAL_LETHALITY

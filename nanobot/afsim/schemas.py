@@ -109,6 +109,19 @@ class ComponentReference(StrictModel):
     parameters: dict[str, Any] = Field(default_factory=dict)
 
 
+class RadarRFIR(StrictModel):
+    """Explicit scalar RF data for a monostatic WSF_RADAR_SENSOR.
+
+    Gains use uniform antenna patterns; this is not a detailed equipment model.
+    """
+
+    frequency_hz: float = Field(gt=0.0, allow_inf_nan=False)
+    power_w: float = Field(gt=0.0, allow_inf_nan=False)
+    tx_antenna_gain_db: float = Field(default=0.0, allow_inf_nan=False)
+    rx_antenna_gain_db: float = Field(default=0.0, allow_inf_nan=False)
+    noise_power_w: float = Field(gt=0.0, allow_inf_nan=False)
+
+
 class SensorIR(StrictModel):
     """A constrained sensor definition supported by the MVP compiler."""
 
@@ -119,6 +132,15 @@ class SensorIR(StrictModel):
     maximum_range_m: float = Field(gt=0.0)
     reports_location: bool = True
     ignore_same_side: bool = True
+    radar: RadarRFIR | None = None
+
+    @model_validator(mode="after")
+    def radar_requires_rf_data(self) -> "SensorIR":
+        if self.base_type == "WSF_RADAR_SENSOR" and self.radar is None:
+            raise ValueError("WSF_RADAR_SENSOR requires explicit radar transmitter/receiver data")
+        if self.base_type != "WSF_RADAR_SENSOR" and self.radar is not None:
+            raise ValueError("radar RF data is only valid for WSF_RADAR_SENSOR, not a geometric substitute")
+        return self
 
 
 class PlatformSensorIR(StrictModel):

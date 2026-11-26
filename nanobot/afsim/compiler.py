@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import log10
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
@@ -11,7 +12,7 @@ from .capabilities import (
     CapabilityKind,
     CapabilityRegistry,
 )
-from .schemas import GeoPoint, PlatformIR, RoutePointIR, ScenarioIR, ScheduledEngagementIR
+from .schemas import GeoPoint, PlatformIR, RoutePointIR, ScenarioIR, ScheduledEngagementIR, SensorIR
 
 
 class CompileError(ValueError):
@@ -144,6 +145,46 @@ def _fire_script(engagement: ScheduledEngagementIR) -> str:
     ])
 
 
+def _sensor_definition(sensor: SensorIR) -> str:
+    """Shared single-file/project sensor rendering, with explicit RF dependencies."""
+    lines: list[str] = []
+    rf = sensor.radar
+    if rf is not None:
+        for suffix, gain in (("TX_GAIN", rf.tx_antenna_gain_db), ("RX_GAIN", rf.rx_antenna_gain_db)):
+            lines += [
+                f"antenna_pattern {sensor.sensor_type_id}_{suffix}",
+                "   uniform_pattern",
+                f"      peak_gain {_number(gain)} dB",
+                "      azimuth_beamwidth 360 deg",
+                "      elevation_beamwidth 180 deg",
+                "end_antenna_pattern",
+                "",
+            ]
+    lines += [f"sensor {sensor.sensor_type_id} {sensor.base_type}", "   mode_template",
+              f"      frame_time {_number(sensor.frame_time_s)} sec"]
+    if sensor.reports_location:
+        lines.append("      reports_location")
+    if rf is not None:
+        lines += [
+            "      transmitter",
+            f"         frequency {rf.frequency_hz:.12g} hz",
+            f"         power {rf.power_w:.12g} watts",
+            f"         antenna_pattern {sensor.sensor_type_id}_TX_GAIN",
+            "      end_transmitter",
+            "      receiver",
+            f"         antenna_pattern {sensor.sensor_type_id}_RX_GAIN",
+            # Fixed-point _number would round tiny SI noise powers to zero.
+            f"         noise_power {_number(10 * log10(rf.noise_power_w))} dbw",
+            "      end_receiver",
+        ]
+    lines += ["   end_mode_template", f"   mode {sensor.mode_name}",
+              f"      maximum_range {_number(sensor.maximum_range_m)} m", "   end_mode"]
+    if sensor.ignore_same_side:
+        lines.append("   ignore_same_side")
+    lines += ["end_sensor", ""]
+    return "\n".join(lines)
+
+
 def _platform_types(scenario: ScenarioIR) -> dict[str, tuple[str, str | None]]:
     """按型号和 mover 去重，并拒绝不同配置映射到同一个类型名。"""
     types: dict[str, tuple[str, str | None]] = {}
@@ -180,6 +221,7 @@ class AfsimCompiler:
             route_points=_route_points,
             platform_type_key=_platform_type_key,
             fire_script=_fire_script,
+            sensor_definition=_sensor_definition,
         )
         self._capability_registry = capability_registry
 

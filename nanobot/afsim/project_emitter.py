@@ -55,8 +55,9 @@ from .compiler import (
     _platform_type_key,
     _platform_types,
     _position,
-    _route_position,
     _route_points,
+    _route_position,
+    _sensor_definition,
 )
 from .linter import lint_project
 from .schemas import (
@@ -77,25 +78,7 @@ def _header(purpose: str) -> str:
 
 def _render_sensor_type(sensor: SensorIR) -> str:
     """一种 sensor 类型的完整定义, 写到 sensors/<type_id>.txt。"""
-    lines = [
-        _header(f"sensor type {sensor.sensor_type_id}"),
-        f"sensor {sensor.sensor_type_id} {sensor.base_type}",
-        "   mode_template",
-        f"      frame_time {_number(sensor.frame_time_s)} sec",
-    ]
-    if sensor.reports_location:
-        lines.append("      reports_location")
-    lines += [
-        "   end_mode_template",
-        f"   mode {sensor.mode_name}",
-        f"      maximum_range {_number(sensor.maximum_range_m)} m",
-        "   end_mode",
-    ]
-    if sensor.ignore_same_side:
-        lines.append("   ignore_same_side")
-    lines.append("end_sensor")
-    lines.append("")
-    return "\n".join(lines)
+    return _header(f"sensor type {sensor.sensor_type_id}") + _sensor_definition(sensor)
 
 
 def _render_weapon_effects_type(weapon_type: str) -> str:

@@ -835,7 +835,7 @@ class ScenarioValidator:
 
         真实 AFSIM 中:
           - weapon {slot_name} {TYPE} 在 platform_type 内引用
-          - weapon {TYPE} WSF_EXPLICIT_WEAPON 在顶层声明
+          - weapon {TYPE} WSF_EXPLICIT_WEAPON / WSF_IMPLICIT_WEAPON 在顶层声明
           - platform_type {TYPE} WSF_PLATFORM 定义导弹本体
         """
         # 收集已定义的 weapon (顶层 weapon 声明)
@@ -844,7 +844,7 @@ class ScenarioValidator:
             stripped = line.strip()
             if "#" in stripped:
                 stripped = stripped[:stripped.index("#")].strip()
-            m = re.match(r"weapon\s+(\S+)\s+WSF_EXPLICIT_WEAPON", stripped)
+            m = re.match(r"weapon\s+(\S+)\s+WSF_(?:EXPLICIT|IMPLICIT)_WEAPON\b", stripped)
             if m:
                 defined_weapons.add(m.group(1))
 

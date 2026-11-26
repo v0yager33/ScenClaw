@@ -721,6 +721,41 @@ class ScenarioGenerator:
 
     # ── Route 生成 (顶层定义) ──
 
+    def _phase_order(self, matrix: list[dict]) -> dict[str, int]:
+        """优先使用 COA phases 列表顺序；旧输入只推导可明确识别的数字编号。
+
+        非编号旧输入按 matrix 中阶段首次出现顺序排列并告警，不按阶段名称猜顺序。
+        排序只作用于副本，不改写上游 COA；同一阶段内的行动保持源顺序。
+        """
+        phases = self.coa_data.get("phases")
+        if phases:
+            order: dict[str, int] = {}
+            for phase in phases:
+                phase_id = phase.get("phase_id")
+                if not isinstance(phase_id, str) or not phase_id.strip():
+                    raise ValueError("COA phases 中 phase_id 必须是非空字符串")
+                if phase_id in order:
+                    raise ValueError(f"COA phases 中重复的 phase_id: {phase_id}")
+                order[phase_id] = len(order)
+            for entry in matrix:
+                phase_id = entry.get("phase_id", "")
+                if phase_id not in order:
+                    raise ValueError(f"matrix 引用了未在 COA phases 声明的 phase_id: {phase_id}")
+            return order
+
+        # 兼容没有 phases 的旧调用；全局顺序避免各实体各自推导出不同的阶段顺序。
+        phase_ids = list(dict.fromkeys(entry.get("phase_id", "") for entry in matrix))
+        numbered = [re.fullmatch(r"(P|Phase_)(\d+)", pid) for pid in phase_ids]
+        if numbered and all(numbered) and len({m[1] for m in numbered if m}) == 1:
+            numbers = {pid: int(m[2]) for pid, m in zip(phase_ids, numbered) if m}
+            phase_ids.sort(key=numbers.__getitem__)
+        elif len(phase_ids) > 1:
+            self.warnings.append(
+                "COA 未声明 phases 且阶段 ID 不是统一数字编号；"
+                "航路按 matrix 中阶段首次出现顺序排列，请提供 phases 明确阶段顺序"
+            )
+        return {pid: idx for idx, pid in enumerate(phase_ids)}
+
     def _generate_routes(self) -> str:
         """为每个有行动序列的 entity 预计算航路点。
 
@@ -729,6 +764,7 @@ class ScenarioGenerator:
         """
         entities = self.coa_data.get("entities", [])
         matrix = self.coa_data.get("matrix", [])
+        phase_order = self._phase_order(matrix)
 
         entity_actions: dict[str, list[dict]] = defaultdict(list)
         for entry in matrix:
@@ -742,7 +778,7 @@ class ScenarioGenerator:
             platform_code = entity.get("platform_code", "")
             actions_by_phase = sorted(
                 entity_actions.get(unit_id, []),
-                key=lambda x: x.get("phase_id", ""),
+                key=lambda x: phase_order[x.get("phase_id", "")],
             )
 
             mapping = self._get_mapping_for_code(platform_code)

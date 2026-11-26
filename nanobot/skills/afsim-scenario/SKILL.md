@@ -1,6 +1,6 @@
 ---
 name: afsim-scenario
-description: 把作战规划转化为 AFSIM 想定代码。支持两条入口：自然语言口述规划（nl_to_afsim 工具，由 AFSIM 想定编译器编译强类型 ScenarioIR）和 MissionOrch-LC 生成的结构化 COA Markdown（五步工具链）。触发词：自然语言想定、口述规划、COA、任务规划、AFSIM 想定、scenario generation、想定生成、COA 转 AFSIM。当用户用自然语言描述作战行动、或提供 COA MD 文件时使用。
+description: 将自然语言需求或结构化 COA 转为 AFSIM 想定；支持默认 ScenarioIR 确定性编译、模型直接写 AFSIM、模型生成 ScenarioIR 后写 AFSIM，以及代码级 ReAct 静态校验与授权实跑修复。用于想定生成、COA 转 AFSIM、模型写代码、雷达武器场景、mission 验证和回放产物准备；Mystic 回放与 Warlock 交互观察另读 afsim-review。
 metadata:
   nanobot:
     requires:
@@ -11,45 +11,47 @@ metadata:
 
 # AFSIM Scenario Generator — 作战规划 → AFSIM 想定
 
-> 本 Skill 教 Agent 如何把作战规划转化为可被 AFSIM Warlock/Wizard 加载运行的
-> 想定代码（.txt）。两条入口共用同一套验证器，按输入形态选择。
+把输入需求转为版本化想定。依据用户选择生成模式；区分静态通过、实跑通过和界面回放通过。保留原始需求及上游 COA，不回调任务规划器削弱条件。
 
 ## 选哪条入口
 
-| 输入形态 | 入口 | 说明 |
+| 输入 / 目标 | 入口 | 说明 |
 | --- | --- | --- |
-| 自然语言口述规划（"2架J-16D突入，预警机在后方400km搜索…"） | `nl_to_afsim` | LLM 只填强类型 ScenarioIR，AFSIM 文本由 AFSIM 想定编译器渲染 |
-| MissionOrch-LC 输出的结构化 COA Markdown | `afsim_agent_loop` 五步工具链 | 依赖 COA 的实体清单/阶段/矩阵表格结构 |
+| 自然语言，保留原默认链路 | `nl_to_afsim`, `generation_mode="ir_compile"` | 模型生成 ScenarioIR，确定性编译生成 AFSIM |
+| 自然语言，模型直接写代码 | `nl_to_afsim`, `generation_mode="llm_direct"` | 不经过 IR，不调用编译器；代码级 ReAct |
+| 自然语言，先结构化再由模型写代码 | `nl_to_afsim`, `generation_mode="llm_from_ir"` | 校验并冻结模型 IR，再模型写 AFSIM；不调用编译器 |
+| 既有结构化 COA 工具链 / WebUI 固定交接 | `afsim_agent_loop` | 按下文入口 B，保持既有来源和执行范围 |
+| Mystic 回放 / Warlock 交互运行 | `afsim-review` Skill | 按需加载手册与环境发现脚本，不把 GUI 启动当作验证成功 |
 
-自然语言输入**不要**走五步工具链：`coa_parse` 需要 `## 六、实体清单` 这类固定表格，
-喂自由文本会解析不出实体。
+自由文本不要直接传给 `coa_parse`，该工具依赖结构化表格。既有 WebUI 交接保持入口 B；用户明确选择新的模型代码链路时，先读取 COA，以原文及只读验收条件传入 `request`，不得偷偷改写来源或省略未实现行为。
 
-## 入口 A：自然语言 → 想定文件（推荐用于口述规划）
+## 入口 A：自然语言 → 想定产物
 
-```
-自然语言规划
-  │  ← LLM 只做语义抽取，输出 ScenarioIR JSON（nl_scenario_plan / nl_to_afsim）
-  ▼
-ScenarioIR ──► Pydantic 强类型校验 + 能力白名单 + 静态 lint
-  │  ← 报错回灌给模型改 IR；再叠一轮 IR 层战术合理性 refine
-  ▼
-AFSIM 文本 ──► AFSIM 想定编译器的 Jinja2 渲染（同一 IR 必得同一输出，不调用大模型）
-  │
-  ▼
-想定文件 .txt
-```
+### 默认确定性编译
 
-关键设计：**修复发生在 IR 层，不在文本层**。不要用正则去补 `end_platform` ——
-文本层补丁能把评分改好看，却治不了根因，还容易改坏本来正确的代码。
+保留 `ir_compile`：模型提取和修复 ScenarioIR，Schema / 能力约束校验，再由编译器生成 AFSIM。该模式修复 IR，不靠猜测式文本补丁提高评分。
 
-三个工具：
+`nl_scenario_plan` 只生成 IR；`scenario_compile` 只编译 IR。下文 IR 校验和 capability 字段适用于这些默认组件，不要当作两种模型代码模式也执行了全部相同检查。
 
-- `nl_to_afsim` — 端到端。参数：`request`（必填，自然语言）、`output_path`、
-  `center_lat` / `center_lon`（战区中心，默认 27.5 / 122.5）、`duration_s`、
-  `scenario_id`、`max_repair_rounds`（默认 3，含需求核对轮）、`audit_requirements`（默认 true）、
-  `check_requirements`（默认 true，把需求里的数值约束抽成条款由代码核验，抽取调用不计轮数）。
-- `nl_scenario_plan` — 只产出 ScenarioIR，不落地 AFSIM，便于人工审阅 IR。
-- `scenario_compile` — AFSIM 想定编译器（AFSIM Scenario Compiler）的工具入口：ScenarioIR → AFSIM 文本，不调用大模型，同一 IR 可反复重放。
+### 模型代码生成与 ReAct
+
+用户要求模型写代码时，明确设置 `llm_direct` 或 `llm_from_ir`。从需求确定平台、时长、组件、输出和验收事件，不固定场景规模、装备值或坐标；参考 `references/code-authoring.md`。该参考随包安装并实际进入代码作者的模型上下文，结果 `skill_context` 记录其标识和内容哈希。
+
+模型动作仅为 `write_code`、`patch_code`、`validate_static`、`run_runtime`、`finish`。补丁必须由模型提出、唯一匹配；每次修改使旧验证失效。保留逐版源文件、模型响应、诊断和源码哈希，不手改最终文件后沿用旧验收。
+
+- `runtime_validate=false`（默认）：仅静态验证，不能声称 mission 已成功运行。
+- `runtime_validate=true`：明确授权实跑；宿主必须提供运行时发现或用户指定的 `AFSIM_MISSION_EXE`。由现有 ExecTool 工作区 / sandbox guard 检查，不绕过权限。
+- `max_codegen_steps` 默认 12，上限 32；`runtime_timeout_s` 默认 30，上限 600；`max_tokens` 为单次输出预算。预算耗尽或模型截断不等于成功。
+- `acceptance_json` 可声明 `expected_platforms`、`minimum_observers`、`event_assertions`。每条事件支持 `event_type`、`source_platform`、`target_platform`、`minimum_count`；沿需求建立，不为过关删减。
+- 当前执行 profile 是单文件：不允许 include、外部资源、宿主 I/O、网络、DIS/XIO、系统命令。不得用 Warlock / Skill 绕过限制。
+
+核对返回的 `success`、`runtime_verified`、`termination_reason`、`static`、`runtime`、`source_unchanged`、`input_unchanged`，以及 `artifact_hash` / `validated_artifact_hash` / `runtime_artifact_hash` 是否对应当前源。静态得分不是完整语义保证；运行警告需报告，不能只报退出码。
+
+### 运行与回放产物
+
+先按 `afsim-review` 定位目标版本的程序与手册，不写死安装目录。Mystic 需要模型源中声明 `event_pipe` 并由本次运行产生新 `.aer`；事件断言使用 `.evt`，二者不能混同。GUI 需用户要求或批准，没有桌面交互工具时只交付启动命令及人工核对点，并标注界面尚未验证。
+
+两个模型模式不使用确定性编译模板；默认模式和 COA 工具链照常保留各自模板与检查机制。
 
 API key 走 `DEEPSEEK_API_KEY` 环境变量，别写进工具参数（会进 trace 和反思记忆）。
 `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` 可切换到任意 OpenAI 兼容服务。
@@ -71,56 +73,11 @@ API key 走 `DEEPSEEK_API_KEY` 环境变量，别写进工具参数（会进 tra
 `ESM_SENSOR` 就当侦收做完了，还在 assumptions 里写"使用默认干扰频段"——
 而想定里根本没有干扰。这类静默退化比直接报错危险得多。
 
-### 域与 mover 的强约束
+### 默认 IR 校验与能力范围
 
-平台的 `domain` 决定 `mover_type`，schema 层强制，违反直接打回：
+按需读取 `references/ir-validation.md`：域与 mover 约束、保守几何可达性、机动性一致性及能力边界。不要让局部文本分类或静态评分替代完整行为验收。
 
-| domain | mover_type | 说明 |
-| --- | --- | --- |
-| air | `WSF_AIR_MOVER` | 已经过真机验证 |
-| sea | `WSF_SURFACE_MOVER` | 高度强制为 0；**未经真机验证** |
-| land | `WSF_GROUND_MOVER` | 高度用地形海拔；**未经真机验证** |
-| space | 不支持 | `WSF_SPACE_MOVER` 用开普勒根数，与经纬高航点模型不同构 |
-
-固定目标（雷达阵地、发射阵地）不给 `mover_type`；给了 `mover_type` 就必须给 `route`
-（至少一个航路点，`speed_mps` 严格大于 0）。想表达平台不动就省略 mover，不要写速度 0 的航路。
-
-### 几何可达性（IR 层，纯计算）
-
-语法检查管不到"想定跑得起来但达不成目标"。这一层用大圆距离 + 3D 斜距校核三件事：
-
-| 检查 | 抓什么 |
-| --- | --- |
-| 断言可达性 | 观察方与目标全程最近距离 > 传感器 `maximum_range_m` → 断言永远不触发 |
-| 航路可完成性 | 航路总长 ÷ 速度 > `duration_s` → 后段航路走不到 |
-| 交战探测支撑 | 射手一方所有传感器全程都够不到目标 → 侦察-锁定-打击链断了 |
-
-判定刻意保守，只在"无论如何都不可能"时才报：最近距离取两条轨迹全组合的最小值
-（时间同步真实值的下界），再减去采样安全余量才与射程比较。宁可漏报，不能误报——
-误报会让修复循环去改一个本来正确的想定。
-
-空间域平台整体跳过：轨道运动未建模，卫星只能摆成一个占位坐标，对它做几何判定
-只会产出无法修复的告警，把修复循环带进死胡同。
-
-### 机动性一致性（IR 层，按 type_hint）
-
-`mover_type` 与平台身份要对得上，两个方向都查：
-
-- **固定设施挂了 mover** —— 雷达站/雷达阵地/机场/发射井带着 `mover_type` 和航路，
-  语法合法但雷达站会跑。
-- **机动装备没有 mover** —— 战斗机/驱逐舰/坦克被建成静止平台，需求里的巡逻、
-  拦截、推进全都不会发生。
-
-分类基于 `type_hint` 自由文本，因此认不出来就返回 `unknown` 什么都不报；
-`移动式`/`车载`/`自行`/`mobile` 这类修饰词会否决"固定设施"判定（移动式发射阵地是能跑的）。
-
-### 当前已知缺口
-
-电子战干扰、ESM 无源侦收、通信/数据链、导弹飞行与制导、雷达方程级建模、
-空间轨道运动、水声探测、行为树自主决策、燃油与空中加油 —— 这些需求会被
-`capability_gaps` 显式列出，能建模的部分照常建（平台/航路/探测/定时发射）。
-
-非作战仿真需求（交通客流、经济、社会）在入口就会被拒绝，不会硬编想定。
+基础 RF 标量雷达和有库存隐式武器已有支持与运行测试；高级雷达、导弹飞行/制导及其他领域需求仍须按当前 registry 与实际证据报告，不沿用旧缺口描述否定已实现能力，也不隐瞒未支持部分。
 
 ## 语法权威性顺序（重要）
 
@@ -470,23 +427,26 @@ scenario_validate(
 
 ### 输出
 
-将生成的代码写入 `output/staging/{{scenario_name}}.txt`。
+按用户指定的工作区输出目录保存产物；未指定时使用工具默认路径。模型代码模式沿用工具的独立 run / version 目录，不移动文件冒充原版本验收。
 
 告知用户:
-- 输出路径
-- 包含的 platform_type 数量和列表
-- 包含的 sensor / weapon 列表
-- 建议下一步: 用 Warlock/Wizard 打开验证
+- 输出路径及当前源码哈希
+- platform_type、sensor / weapon 列表及实际库存
+- 静态 / mission / GUI 验证分别完成到哪一步；运行警告和未实现范围
+- 需要回放或交互观察时按 `afsim-review` 操作，打开界面本身不算验证通过
 
 ### 归档闭环
 
-用户认可后（或 Warlock 验证通过），移动到 `output/verified/scenario/`。
+仅在用户明确要求归档或移动时执行；保留输入、失败版本和证据，不因 GUI 打开或模型自述自动标记 verified。
 
 ## 渐进披露
 
 | 层级 | 文件 | 何时加载 |
 |------|------|----------|
-| 0（始终） | 本文件 | 默认 |
+| 0 | name / description | SkillsLoader 摘要；正文按需读取 |
+| 1 | `references/code-authoring.md` | 模型写 AFSIM；代码作者也从包内加载 |
+| 1 | `references/ir-validation.md` | 默认 IR 校验细节 |
+| 1 | `afsim-review` Skill | 环境发现、Mystic / Warlock 手册与操作边界 |
 | 1 | `platform-mapping.yaml` | 执行 Step 2 时 |
 | 2 | `references/coa-to-afsim-guide.md` | 需要坐标解算或详细映射示例时 |
 | 3 | `afsim-refs/quick-ref.md` | 需要 AFSIM 语法参考时 |

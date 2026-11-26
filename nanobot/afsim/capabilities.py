@@ -87,6 +87,32 @@ DEFAULT_CAPABILITY_REGISTRY = CapabilityRegistry(
             ),
         ),
         Capability(
+            capability_id="sensor.radar.scalar_rf.v1",
+            kind=CapabilityKind.SENSOR_TYPE,
+            afsim_symbol="WSF_RADAR_SENSOR",
+            afsim_version="2.9.0",
+            trust_level=TrustLevel.VERIFIED_RUNTIME,
+            validation_status=ValidationStatus.PASSED,
+            compiler_enabled=True,
+            evidence=(
+                Evidence(
+                    source_kind=SourceKind.AFSIM_DOCUMENTATION,
+                    relative_path="documentation/html/_sources/docs/transmitter.rst.txt",
+                    note="Nonzero transmitter frequency and power; antenna_pattern references",
+                ),
+                Evidence(
+                    source_kind=SourceKind.AFSIM_DOCUMENTATION,
+                    relative_path="documentation/html/_sources/docs/receiver.rst.txt",
+                    note="Explicit receiver noise_power and antenna_pattern",
+                ),
+                Evidence(
+                    source_kind=SourceKind.VERIFIED_LOCAL_SCENARIO,
+                    relative_path="tests/tools/test_afsim_rf_radar.py",
+                    note="AFSIM 2.9.0 real RF tracks plus stocked WEAPON_FIRED/WEAPON_HIT, unchanged project",
+                ),
+            ),
+        ),
+        Capability(
             capability_id="mover.air.v1",
             kind=CapabilityKind.MOVER_TYPE,
             afsim_symbol="WSF_AIR_MOVER",

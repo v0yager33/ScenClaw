@@ -1,6 +1,6 @@
 """AFSIM 想定编译器（AFSIM Scenario Compiler）— ScenarioIR → AFSIM 2.9 文本。
 
-本包是 ScenClaw 里唯一被允许直接产出 AFSIM 语法的组件。它刻意做得很小:
+本包的确定性编译组件负责 ScenarioIR 到 AFSIM 语法的可复现映射:
 
   ScenarioIR JSON
     → Pydantic 强类型校验 (schemas)
@@ -14,7 +14,9 @@
 落到 AFSIM 文本的映射就是可复现、可审计的。
 
 上游 (LLM 负责): 自然语言 → MissionSpec / COA / ScenarioIR
-本包 (确定性):   ScenarioIR → AFSIM 文本
+编译器 (确定性): ScenarioIR → AFSIM 文本
+可选 code_react: 自然语言/只读 ScenarioIR → LLM 写 AFSIM → 校验与模型修复;
+               显式授权后可使用 AFSIM 实跑反馈，不调用上述确定性编译器。
 """
 
 from __future__ import annotations

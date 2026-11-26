@@ -256,13 +256,13 @@ def test_unknown_field_is_rejected_and_reported() -> None:
 def test_capability_whitelist_violation_is_reported() -> None:
     """未登记的 AFSIM 类型必须被能力白名单拦下。"""
     broken = _valid_ir()
-    broken["sensors"][0]["base_type"] = "WSF_RADAR_SENSOR"  # 白名单未放行
+    broken["sensors"][0]["base_type"] = "WSF_ESM_SENSOR"  # 白名单未放行
 
     llm = ScriptedLLM([_dumps(broken), _dumps(_valid_ir())])
     result = ScenarioIRPlanner(llm=llm).plan("预警机搜索红方雷达")
 
     assert result.success
-    assert any("WSF_RADAR_SENSOR" in e for e in result.attempts[0].errors)
+    assert any("WSF_ESM_SENSOR" in e for e in result.attempts[0].errors)
 
 
 def test_invalid_json_triggers_reformat_request() -> None:
@@ -715,7 +715,8 @@ def test_system_prompt_lists_only_whitelisted_types() -> None:
     assert "WSF_AIR_MOVER" in system_prompt
     assert "WSF_IMPLICIT_WEAPON" in system_prompt
     # 未放行的类型不该出现在提示词里, 否则模型会生成编译器拒绝的 IR
-    assert "WSF_RADAR_SENSOR" not in system_prompt
+    assert "WSF_RADAR_SENSOR" in system_prompt
+    assert "WSF_ESM_SENSOR" not in system_prompt
 
 
 def test_system_prompt_explains_instant_kill_semantics() -> None:

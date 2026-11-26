@@ -113,6 +113,81 @@ def test_routes_are_inline_and_start_at_initial_position() -> None:
     assert waypoints[1].startswith("position 27:00:00n 120:30:00e")
 
 
+@pytest.mark.parametrize(("declared", "matrix_ids", "expected"), [
+    pytest.param(["sample", "finish"], ["finish", "sample"], [1, 0],
+                 id="declared-names-override-matrix-order"),
+    pytest.param(["Phase_10", "Phase_2", "Phase_1"],
+                 ["Phase_1", "Phase_2", "Phase_10"], [2, 1, 0],
+                 id="declared-order-overrides-numeric-order"),
+    pytest.param(None, ["sample", "finish"], [0, 1],
+                 id="legacy-names-keep-source-order"),
+    pytest.param(None, ["P10", "P2", "P1", "P11", "P3"], [2, 1, 4, 0, 3],
+                 id="legacy-numbered-phases-use-numeric-order"),
+    pytest.param(None, ["Phase_10", "Phase_2", "Phase_1"], [2, 1, 0],
+                 id="legacy-parser-ids-use-numeric-order"),
+    pytest.param(["sample", "finish"], ["finish", "sample", "sample"], [1, 2, 0],
+                 id="same-phase-action-order-is-stable"),
+    pytest.param(None, ["P01_SAMPLE", "P02_FINISH"], [0, 1],
+                 id="legacy-padded-named-phases-remain-compatible"),
+])
+def test_route_phase_order_preserves_source_contract(
+    declared: list[str] | None, matrix_ids: list[str], expected: list[int],
+) -> None:
+    generator = _generator()
+    generator.coa_data["entities"] = generator.coa_data["entities"][:1]
+    if declared is not None:
+        generator.coa_data["phases"] = [{"phase_id": pid} for pid in declared]
+    generator.coa_data["matrix"] = [
+        {"unit_id": "B_AWACS", "phase_id": pid,
+         "actions": [f"MOVE_TO <WAYPOINT:order_{idx}>"]}
+        for idx, pid in enumerate(matrix_ids)
+    ]
+    coords = [f"0:00:{idx + 1:02d}n 30:00:00w" for idx in range(len(matrix_ids))]
+    generator.coord_map.update({f"<WAYPOINT:order_{idx}>": coord
+                                for idx, coord in enumerate(coords)})
+    before = json.dumps(generator.coa_data, sort_keys=True)
+    generator.generate("phase_order", 60)
+    assert [point["coord"] for point in generator._route_points_by_unit["B_AWACS"]] == [
+        "26:00:00n 119:30:00e", *(coords[idx] for idx in expected),
+    ]
+    assert json.dumps(generator.coa_data, sort_keys=True) == before
+    if declared is None and len(set(matrix_ids)) > 1 and not all(
+        re.fullmatch(r"(?:P|Phase_)\d+", pid) for pid in matrix_ids
+    ):
+        assert any("首次出现顺序" in warning for warning in generator.warnings)
+
+
+def test_legacy_named_phase_order_is_global_across_entities() -> None:
+    generator = _generator()
+    generator.coa_data["matrix"] = [
+        {"unit_id": "B_AWACS", "phase_id": "sample", "actions": [f"MOVE_TO {WP}"]},
+        {"unit_id": "B_AWACS", "phase_id": "finish", "actions": [f"MOVE_TO {TGT}"]},
+        {"unit_id": "B_EW", "phase_id": "finish", "actions": [f"MOVE_TO {TGT}"]},
+        {"unit_id": "B_EW", "phase_id": "sample", "actions": [f"MOVE_TO {WP}"]},
+    ]
+    generator.generate("global_order", 60)
+    for unit_id in ("B_AWACS", "B_EW"):
+        assert [point["coord"] for point in generator._route_points_by_unit[unit_id]] == [
+            "26:00:00n 119:30:00e", "27:00:00n 120:30:00e", "27:30:00n 122:30:00e",
+        ]
+
+
+@pytest.mark.parametrize("phases", [
+    [{"phase_id": "sample"}, {"phase_id": "sample"}],
+    [{"phase_id": ""}],
+    [{"name": "sample"}],
+    [{"phase_id": "finish"}],
+])
+def test_declared_phase_order_rejects_ambiguous_or_unknown_ids(phases: list[dict]) -> None:
+    generator = _generator()
+    generator.coa_data["phases"] = phases
+    generator.coa_data["matrix"] = [
+        {"unit_id": "B_AWACS", "phase_id": "sample", "actions": [f"MOVE_TO {WP}"]},
+    ]
+    with pytest.raises(ValueError, match="phase_id"):
+        generator.generate("invalid_phases", 60)
+
+
 def test_event_output_enabled() -> None:
     code = _code()
     assert "event_output" in code
@@ -123,6 +198,21 @@ def test_event_output_enabled() -> None:
 def test_generated_code_passes_validator() -> None:
     result = ScenarioValidator(_code()).validate_all()
     assert result.errors == 0, [(i.rule_id, i.line_number, i.description) for i in result.issues]
+
+
+@pytest.mark.parametrize("base_type", ["WSF_EXPLICIT_WEAPON", "WSF_IMPLICIT_WEAPON"])
+def test_validator_recognizes_declared_weapon_bases(base_type: str) -> None:
+    code = (
+        f"weapon EMPTY_MOUNT {base_type} # component definition\nend_weapon\n"
+        "platform_type PROBE WSF_PLATFORM\n"
+        "   weapon empty_mount EMPTY_MOUNT\n      quantity 0\n   end_weapon\n"
+        "end_platform_type\nend_time 60 sec\n"
+    )
+    assert not [i for i in ScenarioValidator(code).validate_all().issues if i.rule_id == "SEM_002"]
+    missing = code.replace(f"weapon EMPTY_MOUNT {base_type} # component definition\nend_weapon\n", "")
+    hits = [i for i in ScenarioValidator(missing).validate_all().issues if i.rule_id == "SEM_002"]
+    assert len(hits) == 1
+    assert "EMPTY_MOUNT" in hits[0].description
 
 
 def test_validator_flags_known_runtime_failures() -> None:
@@ -165,21 +255,29 @@ async def test_generated_components_initialize_in_mission(
     )
 
     dep = "<BASE:Start>"
-    wp = "<WAYPOINT:End>"
+    wp = "<WAYPOINT:Middle>"
+    end = "<WAYPOINT:End>"
     departure = "10:00:00n 140:00:00w"
     waypoint = "10:03:00n 140:00:00w"
+    final_waypoint = "10:06:00n 140:00:00w"
     data = await AFSIMGenerateTool().execute(
         coa_data_json=json.dumps({
             "entities": [{
                 "unit_id": "probe", "platform_code": "SYNTHETIC_AIR",
                 "callsign": "component_probe", "base": dep,
             }],
-            "matrix": [{"unit_id": "probe", "phase_id": "P1", "actions": [f"MOVE_TO {wp}"]}],
+            "phases": [{"phase_id": "sample"}, {"phase_id": "finish"}],
+            # 故意打乱 matrix，并使用原来会被字母排序颠倒的名称。
+            "matrix": [
+                {"unit_id": "probe", "phase_id": "finish", "actions": [f"MOVE_TO {end}"]},
+                {"unit_id": "probe", "phase_id": "sample", "actions": [f"MOVE_TO {wp}"]},
+            ],
             "geo_refs": [],
         }),
         coords_json=json.dumps({"resolved": [
             {"ref_id": dep, "afsim_coord": departure},
             {"ref_id": wp, "afsim_coord": waypoint},
+            {"ref_id": end, "afsim_coord": final_waypoint},
         ]}),
         matches_json=json.dumps({"platform_groups": [{
             "platform_code": "SYNTHETIC_AIR", "afsim_type_name": "COMPONENT_PROBE",
@@ -200,7 +298,7 @@ async def test_generated_components_initialize_in_mission(
     route = re.search(r"^ +route\n(.*?)^ +end_route$", text, re.M | re.S)
     assert route is not None
     assert [line.strip().split(" altitude ", 1)[0] for line in route[1].splitlines()] == [
-        f"position {departure}", f"position {waypoint}",
+        f"position {departure}", f"position {waypoint}", f"position {final_waypoint}",
     ]
 
     output = tmp_path / "output"

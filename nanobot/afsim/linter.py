@@ -38,6 +38,9 @@ _BLOCK_STARTS = {
     "platform_type": "end_platform_type",
     "mode": "end_mode",
     "mode_template": "end_mode_template",
+    "transmitter": "end_transmitter",
+    "receiver": "end_receiver",
+    "antenna_pattern": "end_antenna_pattern",
     "route": "end_route",
     "event_output": "end_event_output",
     "event_pipe": "end_event_pipe",
@@ -63,6 +66,8 @@ def lint_afsim(text: str) -> LintResult:
     diagnostics: list[LintDiagnostic] = []
     stack: list[tuple[str, int]] = []
     sensor_types: dict[str, int] = {}
+    antenna_types: dict[str, int] = {}
+    antenna_references: list[tuple[str, int]] = []
     platform_types: dict[str, int] = {}
     platform_ids: dict[str, int] = {}
     sensor_references: list[tuple[str, int]] = []
@@ -119,7 +124,18 @@ def lint_afsim(text: str) -> LintResult:
                 )
             continue
 
-        if keyword == "sensor" and len(tokens) >= 3:
+        if keyword == "antenna_pattern" and len(tokens) >= 2:
+            name = tokens[1]
+            if not stack:
+                if name in antenna_types:
+                    diagnostics.append(LintDiagnostic(
+                        Severity.ERROR, "antenna_pattern.duplicate", f"duplicate antenna pattern {name}", line_number,
+                    ))
+                antenna_types[name] = line_number
+                stack.append(("end_antenna_pattern", line_number))
+            else:
+                antenna_references.append((name, line_number))
+        elif keyword == "sensor" and len(tokens) >= 3:
             name = tokens[1]
             if name in sensor_types:
                 diagnostics.append(
@@ -202,6 +218,11 @@ def lint_afsim(text: str) -> LintResult:
             )
         )
 
+    for antenna_type, line_number in antenna_references:
+        if antenna_types.get(antenna_type, line_number) >= line_number:
+            diagnostics.append(LintDiagnostic(
+                Severity.ERROR, "antenna_pattern.unknown_type", f"unknown antenna pattern {antenna_type}", line_number,
+            ))
     for sensor_type, line_number in sensor_references:
         if sensor_types.get(sensor_type, line_number) >= line_number and sensor_type != "WSF_GEOMETRIC_SENSOR":
             diagnostics.append(
