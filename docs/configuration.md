@@ -1445,7 +1445,9 @@ Keep whitelist entries as narrow as possible, such as a single host CIDR (`192.1
 
 nanobot supports multiple web search providers. Configure in `~/.nanobot/config.json` under `tools.web.search`.
 
-By default, web search uses `duckduckgo`, and it works out of the box without an API key.
+By default, web search uses `duckduckgo` through `ddgs`. It does not need a search API key, but it does require network access to the search engines used by `ddgs`. If the default search fails in your network, set `tools.web.proxy` to a reachable proxy you manage and restart the agent, or configure another provider below. Search provider keys are separate from model provider keys.
+
+In chat, ask nanobot to search the web and cite its sources, for example: `联网搜索 Python pathlib 的官方文档，概括用途并附来源链接`. With web tools enabled and a tool-capable model, the assistant can search public sources, read selected pages, and synthesize an answer with links. Search terms are sent to the selected search service; do not include secrets or private content.
 
 | Provider | Config fields | Env var fallback | Free |
 |----------|--------------|------------------|------|

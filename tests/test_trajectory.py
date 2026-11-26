@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import importlib
 import json
+import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -25,6 +26,17 @@ def recorder(tmp_path):
     yield value
     value.flush()
     core._RECORDER = old
+
+
+@pytest.fixture(params=["real", "coarse"])
+def event_clock(request, monkeypatch):
+    if request.param == "coarse":
+        class CoarseClock(core.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 1, 1, tzinfo=tz)
+
+        monkeypatch.setattr(core, "datetime", CoarseClock)
 
 
 def events(recorder):
@@ -58,7 +70,7 @@ def test_redaction_concurrency_and_permissions(recorder):
         "call_id",
         "attempt_id"))
         for r in rows)
-    if hasattr(stat, "S_IMODE"):
+    if os.name != "nt" and hasattr(stat, "S_IMODE"):
         assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in recorder.files)
 
 
@@ -77,6 +89,46 @@ def test_writer_failure_does_not_break_result(recorder, monkeypatch):
         call.complete({"content": "business result"})
     recorder.flush()
     assert recorder.errors > 0
+
+
+def test_flush_uses_writable_handle_without_changing_events(recorder, monkeypatch):
+    core.emit("test", {"content": "保持原始轨迹"})
+    recorder.flush()
+    assert recorder.errors == 0
+    before = {p: p.read_bytes() for p in recorder.files}
+    real_open = os.open
+    flags = []
+
+    def opened(path, mode, *args, **kwargs):
+        flags.append(mode)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(core.os, "open", opened)
+    recorder.flush()
+    assert flags and all(flag & (os.O_WRONLY | os.O_RDWR) for flag in flags)
+    assert recorder.errors == 0
+    assert before == {p: p.read_bytes() for p in recorder.files}
+
+
+def test_flush_failure_closes_handle_and_reports_error(recorder, monkeypatch):
+    core.emit("test", {"content": "即使fsync失败也已落盘"})
+    recorder.flush()
+    before = recorder.errors
+    closed = []
+    real_close = os.close
+
+    def fail(fd):
+        raise OSError("模拟fsync失败")
+
+    def close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(core.os, "fsync", fail)
+    monkeypatch.setattr(core.os, "close", close)
+    recorder.flush()
+    assert len(closed) == len(recorder.files)
+    assert recorder.errors == before + len(recorder.files)
 
 
 def test_blob_roundtrip_and_tamper(recorder):
@@ -203,7 +255,7 @@ def broken_then_repaired(recorder):
     return first.id, second.id, prompt, broken, repaired
 
 
-def test_recovery_survives_corrected_initial(recorder, tmp_path):
+def test_recovery_survives_corrected_initial(recorder, tmp_path, event_clock):
     first, second, prompt, broken, repaired = broken_then_repaired(recorder)
     before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in recorder.files} if recorder.files else {}
     work = tmp_path / "work"
@@ -309,7 +361,7 @@ def test_tool_protocol_and_ast_only_candidate(recorder, tmp_path):
     assert processing.load_rows(tmp_path / "work/original.jsonl")[0]["status"] == "candidate"
 
 
-def test_checkpoint_result_survives_crash_window(recorder, tmp_path, monkeypatch):
+def test_checkpoint_result_survives_crash_window(recorder, tmp_path, monkeypatch, event_clock):
     broken_then_repaired(recorder)
     work = tmp_path / "work"
     recorder.flush()
@@ -551,11 +603,11 @@ def test_sdk_http_defaults_are_preserved():
     from openai import DEFAULT_TIMEOUT
 
     with http.sdk_http_client() as client:
-        assert client.timeout == DEFAULT_TIMEOUT
+        assert client.timeout.as_dict() == DEFAULT_TIMEOUT.as_dict()
         assert client.follow_redirects is True
 
 
-def test_build_repairs_and_keeps_verified_recovery(recorder, tmp_path):
+def test_build_repairs_and_keeps_verified_recovery(recorder, tmp_path, event_clock):
     first, second, _, broken, _ = broken_then_repaired(recorder)
     recorder.flush()
     raw = {path: path.read_bytes() for path in recorder.files}
@@ -721,7 +773,7 @@ def test_synthetic_recovery_supervises_only_final_repair(recorder, tmp_path):
     assert rows[0]["messages"][:-1] == request["messages"]
 
 
-def test_semantic_error_is_repaired_and_not_supervised(recorder, tmp_path):
+def test_semantic_error_is_repaired_and_not_supervised(recorder, tmp_path, event_clock):
     prompt = [{"role": "user", "content": "返回 1"}]
     broken = {"role": "assistant", "content": "```python\ndef value():\n    return 0\n```"}
     fixed = {"role": "assistant", "content": "```python\ndef value():\n    return 1\n```"}
@@ -922,6 +974,17 @@ def test_synthesize_default_is_unlimited_and_zero_still_disables(recorder, tmp_p
         else:
             asyncio.run(cli.synthesize(work, complete, "mock"))
     assert len(calls) == len(set(calls)) == 13
+
+
+def test_event_order_does_not_invent_cross_writer_dependencies():
+    first = {"timestamp": "2026-01-01T00:00:00+00:00", "writer_id": "a", "sequence": 1}
+    second = {**first, "sequence": 2}
+    assert processing.event_precedes(first, second)
+    assert not processing.event_precedes(second, first)
+    assert not processing.event_precedes(first, first)
+    assert not processing.event_precedes(first, {**second, "writer_id": "b"})
+    assert not processing.event_precedes({"timestamp": first["timestamp"]}, second)
+    assert processing.event_precedes(first, {**second, "timestamp": "2026-01-02T00:00:00+00:00"})
 
 
 def test_shared_contract_sources_match():

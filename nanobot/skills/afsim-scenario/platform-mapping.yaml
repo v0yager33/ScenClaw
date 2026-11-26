@@ -41,8 +41,9 @@ KJ-500:
     - name: link16_comm
       type: WSF_COMM_TRANSCEIVER
       params:
-        frequency: "1030 MHz"
-        maximum_range: "600 km"
+        # comm 只能配置 AFSIM 支持的通信命令。frequency / maximum_range 属于
+        # 电台/收发机模型, 写在 WSF_COMM_TRANSCEIVER 上真机会报 Unknown command。
+        network_name: link16
   default_processors:
     - name: track_fusion
       type: WSF_TRACK_PROCESSOR
@@ -63,19 +64,23 @@ J-16D:
       type: WSF_ESM_SENSOR
       params:
         frame_time: "1 sec"
-        receive_only: true
         reports_bearing: true
         reports_location: true
-    - name: ew_jammer
-      type: WSF_GEOMETRIC_SENSOR
-      params:
-        transmit_only: true
-        maximum_range: "400 km"
+      # 无源传感器必须声明频段, 否则初始化报 No frequency bands defined;
+      # 且 mode 之前必须先有 mode_template。
+      mode_template:
+        maximum_range: "500 km"
+        frequency_band: "2 ghz 18 ghz"
+      modes:
+        - name: SEARCH
+          params:
+            maximum_range: "500 km"
+            frequency_band: "2 ghz 18 ghz"
   default_weapons:
     - name: pl_15
       type: bvraam
       quantity: 2
-  notes: "歼-16D 电子战机，频率隔离干扰主力"
+  notes: "歼-16D 电子战机，频率隔离干扰主力（干扰行为未建模，仅被动侦收）"
 
 J-20:
   icon: F-22

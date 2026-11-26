@@ -203,6 +203,10 @@ afsim_agent_loop(coa_file_path="scenarios/<handoff_id>/coa.md", mode="hybrid",
 
 候选只能修复真实验证问题或做只读查询，不能覆盖来源 COA、实体、任务、坐标、仿真时长和已选执行范围。按动作及产物 hash 去重，优先错误更少、得分更高、改动更少，不优于基线则保留基线；只有采用分支的修复记忆会合并，未选分支不写长期记忆。生成使用工具预处理得到的完整来源，不能用模型自行编造的参数替代。
 
+模型回复须遵循当前阶段的 `response_contract`：清单、原则、子问题与动作不是同一种格式。fix 只引用当前真实验证问题的 rule_id，不引用清单检查项 ID；每次修一条并自动复验，同一规则的多条问题可连续修。来源审查失败且没有可修复静态问题时，返回 `review_unconfirmed` 并保留证据，不重复消耗预算。
+
+部署坐标仅采用来源中唯一关联的参考点；缺失或歧义时警告，不任取第一个目标。呼号到平台标识符的归一化保留映射，推断坐标注明置信度。阶段触发、任务行为、效果评估和决策分支的未实现部分必须如实报告；组件定义或注释不能算作行为已实现。
+
 成功必须当前非空代码已真实验证、达到目标分数且错误为零；代码改变立即使旧验证和审查失效。verify 还需当前版本审查通过，切换策略不能绕过已启用的审查要求。`verification_report.source=model_review` 是补充意见，不是仿真证据；审查未完成会标注 `review_unconfirmed`。输出始终为 `validation_scope=scenario_static_rules`、`runtime_verified=false`，不能据此声称已经通过 `mission.exe` 真机验证。
 
 预算／周期耗尽、提前 stop 或工具失败时，核对 `success`、`termination_reason`、`diagnostics`、`best_verified`，不要把失败自动改成成功或重启任务。classic 保留 `converged / rounds / history / score_trajectory`，模型模式保留 `trajectory / total_steps / reflections / memory_stats`；新增统一的 `requested_mode / selected_strategy / strategy_history / llm_calls / budget / verification_report`。长期记忆沿用 `~/.nanobot/afsim_memory.json`，每次运行仅持久化一次反思。
@@ -398,7 +402,7 @@ end_radar_signature
 
 按 entity 的 category 分配传感器:
 - awacs → 远程预警雷达 sensor
-- ew → ESM sensor（被动侦收）
+- ew → ESM 命名的组件定义；不代表已实现被动侦收或电子战任务行为
 - fighter → 火控雷达 sensor
 - sam → 搜索雷达 + 火控雷达
 
@@ -415,14 +419,14 @@ end_radar_signature
 | TAKEOFF <BASE:X> | 初始 position = BASE 坐标 + speed |
 | MOVE_TO <WAYPOINT:X> | route position = WAYPOINT 坐标 + speed |
 | PATROL <ORBIT:X> | 两个相邻 position 形成巡逻轨道 |
-| ENGAGE | weapon 发射（不生成 route 点，但需 target 指定） |
+| ENGAGE | 不生成 route 点，当前未实现发射行为，必须列为能力缺口 |
 | LOITER | 同一 position 停留（end_time 控制） |
 | EGRESS / RTB | route position 指向撤离点/基地 |
 | REFUEL | route position = 加油区坐标 |
 
 ### 4f: processor / comm
 
-如有数据链/通信需求，生成 comm_transceiver 和 processor 定义。
+按映射生成组件定义；这不等于数据链、SHARE_TRACK 或任务协同已经实现，未实现的行为必须保留在警告中。
 
 ### 4g: 全局配置
 

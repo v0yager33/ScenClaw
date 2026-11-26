@@ -1,9 +1,11 @@
 """Tests for multi-provider web search."""
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
-from nanobot.agent.tools.web import WebSearchTool
+from nanobot.agent.tools.web import WebSearchTool, WebToolsConfig
 from nanobot.config.schema import WebSearchConfig
 
 
@@ -276,23 +278,44 @@ async def test_searxng_search(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_duckduckgo_search(monkeypatch):
+async def test_duckduckgo_search_uses_configured_proxy_and_preserves_citations(monkeypatch):
+    proxy_url = "http://proxy.example:8080"
+    calls = []
+
     class MockDDGS:
-        def __init__(self, **kw):
-            pass
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
 
         def text(self, query, max_results=5):
+            calls.append((query, max_results))
             return [{"title": "DDG Result", "href": "https://ddg.example", "body": "From DuckDuckGo"}]
 
-    monkeypatch.setattr("nanobot.agent.tools.web.DDGS", MockDDGS, raising=False)
-    import nanobot.agent.tools.web as web_mod
-    monkeypatch.setattr(web_mod, "DDGS", MockDDGS, raising=False)
-
     monkeypatch.setattr("ddgs.DDGS", MockDDGS)
+    ctx = SimpleNamespace(
+        config=SimpleNamespace(
+            web=WebToolsConfig(proxy=proxy_url, search=WebSearchConfig(timeout=3, max_results=2)),
+        ),
+        provider_snapshot_loader=None,
+    )
+    result = await WebSearchTool.create(ctx).execute(query="Python 文档")
 
-    tool = _tool(provider="duckduckgo")
-    result = await tool.execute(query="hello")
-    assert "DDG Result" in result
+    assert calls == [{"proxy": proxy_url, "timeout": 3}, ("Python 文档", 2)]
+    assert result.startswith("[External content")
+    assert "1. DDG Result\n   https://ddg.example\n   From DuckDuckGo" in result
+
+
+@pytest.mark.asyncio
+async def test_duckduckgo_search_failure_does_not_expose_proxy_credentials(monkeypatch):
+    def fail(**kwargs):
+        raise ValueError(f"Could not connect to {kwargs['proxy']}")
+
+    monkeypatch.setattr("ddgs.DDGS", fail)
+    tool = WebSearchTool(proxy="http://user:secret@proxy.example:8080")
+    result = await tool.execute(query="Python 文档")
+
+    assert result.startswith("Error: DuckDuckGo search failed.")
+    assert "tools.web.proxy" in result
+    assert "secret" not in result
 
 
 @pytest.mark.asyncio
@@ -560,7 +583,7 @@ async def test_duckduckgo_timeout_returns_error(monkeypatch):
     tool.config.timeout = 0.2
     result = await tool.execute(query="test")
     gate.set()
-    assert "Error" in result
+    assert result.startswith("Error: DuckDuckGo search timed out.")
 
 
 @pytest.mark.asyncio

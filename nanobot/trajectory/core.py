@@ -229,7 +229,7 @@ class Recorder:
             self._queue.join()
         for path in tuple(self.files):
             try:
-                fd = os.open(path, os.O_RDONLY)
+                fd = os.open(path, os.O_WRONLY | os.O_APPEND)
                 try:
                     os.fsync(fd)
                 finally:

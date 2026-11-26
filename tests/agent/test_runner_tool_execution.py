@@ -10,6 +10,7 @@ import pytest
 from nanobot.agent.runner import AgentRunner, AgentRunSpec
 from nanobot.agent.tools.base import Tool
 from nanobot.agent.tools.registry import ToolRegistry
+from nanobot.agent.tools.web import WebSearchTool
 from nanobot.config.schema import AgentDefaults
 from nanobot.providers.base import LLMResponse, ToolCallRequest
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
@@ -96,6 +97,60 @@ def _tool_message(result, tool_call_id: str) -> dict:
         msg for msg in result.messages
         if msg.get("role") == "tool" and msg.get("tool_call_id") == tool_call_id
     ][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search_fails", [False, True])
+async def test_runner_delivers_web_search_evidence_or_error_to_model(monkeypatch, search_fails):
+    query = "Python pathlib 官方文档"
+    source = "https://docs.python.org/3/library/pathlib.html"
+
+    class MockDDGS:
+        def __init__(self, **kwargs):
+            pass
+
+        def text(self, text, max_results):
+            assert (text, max_results) == (query, 1)
+            if search_fails:
+                raise ConnectionError("search endpoint unavailable")
+            return [{"title": "pathlib", "href": source, "body": "Object-oriented filesystem paths"}]
+
+    monkeypatch.setattr("ddgs.DDGS", MockDDGS)
+    tools = ToolRegistry()
+    tools.register(WebSearchTool())
+    calls = []
+    answer = "联网搜索失败，未能核实。" if search_fails else f"来源：[Python 官方文档]({source})"
+
+    async def chat_with_retry(*, messages, tools, **kwargs):
+        calls.append(len(messages))
+        assert any(tool["function"]["name"] == "web_search" for tool in tools)
+        if len(calls) == 1:
+            return LLMResponse(content=None, tool_calls=[ToolCallRequest(
+                id="search_1", name="web_search", arguments={"query": query, "count": 1},
+            )])
+        tool_result = messages[-1]
+        assert tool_result["role"] == "tool"
+        assert tool_result["tool_call_id"] == "search_1"
+        if search_fails:
+            assert "Error: DuckDuckGo search failed." in tool_result["content"]
+            assert source not in tool_result["content"]
+        else:
+            assert tool_result["content"].startswith("[External content")
+            assert source in tool_result["content"]
+        return LLMResponse(content=answer)
+
+    provider = MagicMock()
+    provider.chat_with_retry = chat_with_retry
+    result = await AgentRunner(provider).run(AgentRunSpec(
+        initial_messages=[{"role": "user", "content": f"联网搜索 {query}，附来源"}],
+        tools=tools,
+        model="test-model",
+        max_iterations=2,
+        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
+    ))
+
+    assert calls == [1, 3]
+    assert result.final_content == answer
 
 
 @pytest.mark.asyncio

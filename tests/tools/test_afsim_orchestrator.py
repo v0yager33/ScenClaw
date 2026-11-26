@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -46,10 +47,12 @@ class FakeLLM:
     def __init__(self, replies):
         self.replies = list(replies)
         self.requests = []
+        self.messages = []
         self.last_finish_reason = "stop"
 
     def chat(self, messages, **kwargs):
         request = json.loads(messages[1]["content"])
+        self.messages.append(copy.deepcopy(messages))
         self.requests.append({**request, "kwargs": kwargs})
         if not self.replies:
             raise AssertionError(f"未预期的模型调用：{request['phase']}")
@@ -626,3 +629,154 @@ def test_orchestration_events_include_choices_reviews_candidates_and_format_erro
             "orchestration_candidate_selected", "orchestration_format_error"} <= names
     selected = next(data for event, data in events if event == "orchestration_candidate_selected")
     assert selected["candidate_id"] == 0 and selected["artifact_hash"] == result["artifact_hash"]
+
+
+@pytest.mark.parametrize("phase,key,limit", [
+    ("self-ask:decompose", "questions_count", "1–3"),
+    ("step-back:abstract", "principles_count", "1–8"),
+    ("verify:checklist", "checks_count", "1–8"),
+    ("verify:review", "actions_count", "0–3"),
+    ("breadth:candidates", "candidates_count", "1–2"),
+    ("react:act", "actions_count", "1–3"),
+])
+def test_phase_contract_explicitly_describes_enforced_limits(phase, key, limit):
+    run, _, _ = engine("react", [], breadth_width=2)
+    contract = run._response_contract(phase)
+    assert contract[key].startswith(limit)
+    if phase in {"verify:review", "breadth:candidates"}:
+        assert set(contract["allowed_actions"]) == {"fix", "validate", "analyze", "recall"}
+        assert contract["forbidden_actions"] == ["generate", "reflect", "stop"]
+        assert set(contract["action_inputs"]["fix"]) == {"rule_id"}
+
+
+def test_checklist_retry_repeats_correct_phase_without_replaying_bad_structure():
+    bad = {"action": "validate", "input": checklist()}
+    run, llm, _ = engine("verify", [bad, checklist(), review()], tools=FakeTools("GOOD"))
+    result = run.run("修复真实接口误解", CONTEXT)
+    assert result["success"] and result["llm_calls"] == 3
+    assert "response_contract" in llm.requests[0]
+    retried = llm.messages[1]
+    assert not any(m["role"] == "assistant" for m in retried)
+    correction = json.loads(retried[-1]["content"])
+    assert correction["phase"] == "verify:checklist"
+    assert correction["response_contract"]["checks_count"].startswith("1–8")
+    assert "顶层" in correction["instructions"]
+
+
+def test_verify_stops_with_evidence_when_source_gap_has_no_tool_fix():
+    run, llm, tools = engine("verify", [checklist(), review("fail")], tools=FakeTools("GOOD"))
+    result = run.run("不能假修复未实现的任务", CONTEXT)
+    assert not result["success"] and result["termination_reason"] == "review_unconfirmed"
+    assert result["llm_calls"] == 2 and not tools.fixed
+    assert result["verification_report"]["checks"][0]["status"] == "fail"
+    assert result["verification_report"]["current_review_valid"]
+    assert llm.requests[-1]["state"]["allowed_fix_rules"] == []
+
+
+def test_verify_rejects_check_id_as_rule_and_can_return_unresolved_review():
+    bad = review("fail", ("scope",))
+    run, llm, tools = engine("verify", [checklist(), bad, review("fail")], tools=FakeTools("GOOD"))
+    result = run.run("检查项id不是修复规则", CONTEXT)
+    assert result["termination_reason"] == "review_unconfirmed" and not tools.fixed
+    assert result["llm_calls"] == 3
+    assert "不能引用检查项id" in result["diagnostics"][0]["error"]
+    assert llm.requests[-1]["response_contract"]["actions_count"] == "0–3"
+
+
+def test_breadth_retry_identifies_exact_forbidden_action():
+    bad = {"actions": [*candidate("A", "B")["actions"], {"action": "stop", "input": {}}]}
+    run, llm, _ = engine("breadth", [{"candidates": [bad]},
+                                    {"candidates": [candidate("A", "B")]}])
+    result = run.run("不得让候选停止主流程", CONTEXT)
+    assert result["success"] and result["llm_calls"] == 2
+    assert "stop" in result["diagnostics"][0]["error"]
+    assert llm.requests[-1]["state"]["allowed_fix_rules"] == ["A", "B"]
+    assert result["candidate_history"][0]["accepted"]
+
+
+async def real_pipeline():
+    from nanobot.agent.tools.afsim_generator_tool import ScenarioGenerator
+    from nanobot.agent.tools.coa_parser_tool import COAParseTool
+    from nanobot.agent.tools.coord_resolver_tool import CoordResolveTool
+    from nanobot.agent.tools.template_matcher_tool import TemplateMatchTool
+
+    path = Path(__file__).resolve().parents[2] / "nanobot/skills/afsim-scenario/examples/simplified_sead.md"
+    coa = json.loads(await COAParseTool().execute(file_path=str(path)))
+    matches = json.loads(await TemplateMatchTool().execute(entities_json=json.dumps(coa["entities"])))
+    coords = json.loads(await CoordResolveTool().execute(geo_refs_json=json.dumps(coa["geo_refs"])))
+    generator = ScenarioGenerator(coa, coords, matches)
+    context = {"coa_data": coa, "coords": coords, "matches": matches,
+               "scenario_name": coa["name"], "end_time": 21600}
+    return generator, context
+
+
+async def test_breadth_repairs_repeated_real_rule_with_independent_validation():
+    from nanobot.agent.tools.afsim_agent_loop import FixStrategyLibrary
+    from nanobot.agent.tools.scenario_validator_tool import ScenarioValidator
+
+    generator, context = await real_pipeline()
+    original = generator.generate(context["scenario_name"], 21600)
+    damaged = original + "\nend_sensor\nend_mover\n"
+    assert ScenarioValidator(damaged).validate_all().errors == 2
+
+    def validate(code):
+        result = ScenarioValidator(code).validate_all()
+        return {"score": result.score, "summary": {"errors": result.errors}, "issues": [
+            {"rule": i.rule_id, "line": i.line_number, "description": i.description,
+             "severity": i.severity} for i in result.issues]}
+
+    llm = FakeLLM([{"candidates": [candidate("SYN_001"), candidate("SYN_001", "SYN_001")]}])
+    run = AfsimOrchestrator(llm, {"generate": lambda *args: {"scenario_code": damaged},
+        "validate": validate, "fix": FixStrategyLibrary().apply_fix}, MemoryStore(),
+        OrchestrationOptions.from_kwargs({"mode": "breadth"}))
+    result = run.run("修复真实同规则多条错误", context)
+    actual = ScenarioValidator(result["scenario_code"]).validate_all()
+    assert result["success"] and actual.errors == 0 and actual.score == 100
+    assert [c["accepted"] for c in result["candidate_history"]] == [False, True]
+    assert len(run.memory._short_term) == 2
+    assert llm.requests[0]["state"]["allowed_fix_rules"] == ["SYN_001"]
+
+
+async def test_generator_uses_entity_specific_coordinates_and_preserves_callsign_mapping():
+    from nanobot.agent.tools.scenario_validator_tool import ScenarioValidator
+
+    generator, context = await real_pipeline()
+    before = copy.deepcopy(context)
+    code = generator.generate(context["scenario_name"], 21600)
+    expected = {"red_sam_1": "27:30:00n 122:30:00e",
+                "red_hq22_1": "27:35:00n 122:25:00e",
+                "red_hq22_2": "27:35:00n 122:25:00e",
+                "red_ew": "27:32:00n 122:28:00e"}
+    for name, coordinate in expected.items():
+        block = re.search(rf"^platform {name} .*?^end_platform", code, re.M | re.S)
+        assert block and f"position {coordinate}" in block[0]
+    assert "red-hq22-1 -> red_hq22_1" in code
+    assert "confidence=0.5" in code and "未经外部核验" in code
+    assert "未实现阶段触发" in code and "未实现行动" in code
+    assert ScenarioValidator(code).validate_all().errors == 0
+    assert generator.stats.lines_of_code == len(code.splitlines())
+    assert generator.generate(context["scenario_name"], 21600) == code
+    assert context == before
+
+
+@pytest.mark.parametrize("base", ["-", "<BASE:missing>"])
+def test_ambiguous_or_missing_source_coordinates_are_not_replaced(base):
+    from nanobot.agent.tools.afsim_generator_tool import ScenarioGenerator
+
+    coords = {"resolved": [
+        {"ref_id": "<TARGET:A>", "afsim_coord": "30:00:00n 120:00:00e"},
+        {"ref_id": "<TARGET:B>", "afsim_coord": "31:00:00n 121:00:00e"}]}
+    generator = ScenarioGenerator({}, coords, {})
+    assert generator._find_coord_for_entity("unknown", {"base": base, "side": "RED"}) == ""
+    assert generator.warnings
+
+
+@pytest.mark.parametrize("callsigns,expected", [
+    ("RED-HQ22-1, RED-HQ22-2", ["red-hq22-1", "red-hq22-2"]),
+    ("THUNDER_11~14", [f"thunder_{i}" for i in range(11, 15)]),
+    ("KNIGHT_1, KNIGHT_2", ["knight_1", "knight_2"]),
+])
+def test_callsign_numbers_in_model_names_are_not_descending_ranges(callsigns, expected):
+    from nanobot.agent.tools.afsim_generator_tool import ScenarioGenerator
+
+    assert ScenarioGenerator({}, {}, {})._parse_callsigns(callsigns) == expected

@@ -65,7 +65,7 @@ platform {{ platform.platform_id }} {{ platform | platform_type_key }}
 {% endfor %}
 {% if platform.route %}
    route
-{% for point in platform.route %}
+{% for point in platform | route_points %}
       position {{ point | route_position }}
 {% endfor %}
    end_route
@@ -83,6 +83,9 @@ event_output
    enable SENSOR_DETECTION_ATTEMPT
    enable SENSOR_TRACK_INITIATED
    enable WEAPON_FIRED
+   enable WEAPON_HIT
+   enable PLATFORM_BROKEN
+   enable PLATFORM_DELETED
 end_event_output
 
 event_pipe

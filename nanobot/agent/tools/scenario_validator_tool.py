@@ -526,7 +526,40 @@ class ScenarioValidator:
         self._check_base_types()
         self._check_coordinate_format()
         self._check_units()
+        self._check_runtime_invalid_commands()
         # 注: AFSIM 支持 # 行尾注释, 不检查行尾注释
+
+    def _check_runtime_invalid_commands(self) -> None:
+        """抓 mission.exe 一定会拒绝、但块结构/基类型检查看不出的写法。
+
+        这两类写法本工具自己生成过, 静态检查全绿、真机解析阶段直接 FATAL:
+
+        - ``thread_count 4``: AFSIM 2.9 没有这个全局命令 (Unknown command);
+        - ``sensor x WSF_COMM_TRANSCEIVER`` / ``WSF_RADIO_*``: 通信设备不是传感器
+          (Unknown sensor), 必须写成 ``comm ... end_comm``。
+
+        真实官方语料里两者都不出现, 所以按 error 报不会造成误报。
+        """
+        for i, line in enumerate(self.lines, 1):
+            stripped = _strip_comments(line).strip()
+            if not stripped:
+                continue
+            if re.match(r"^thread_count\b", stripped):
+                self.result.add_issue(ValidationIssue(
+                    level="syntax", severity="error", line_number=i,
+                    description="thread_count 不是 AFSIM 2.9 命令, mission.exe 会报 Unknown command",
+                    suggestion="删除该行; 需要多线程用 mission.exe 命令行参数控制",
+                    rule_id="SYN_010",
+                ))
+                continue
+            match = re.match(r"^sensor\s+\S+\s+(WSF_COMM_\w+|WSF_RADIO_\w+)", stripped)
+            if match:
+                self.result.add_issue(ValidationIssue(
+                    level="syntax", severity="error", line_number=i,
+                    description=f"通信设备 {match.group(1)} 不能作为 sensor 定义 (Unknown sensor)",
+                    suggestion="改用 comm <name> <type> ... end_comm 块",
+                    rule_id="SYN_010",
+                ))
 
     def _check_block_pairing(self) -> None:
         """检查所有 begin/end 块是否正确配对。

@@ -168,7 +168,7 @@ def _format_results(query: str, items: list[dict[str, Any]], n: int) -> str:
     """Format provider results into shared plaintext output."""
     if not items:
         return f"No results for: {query}"
-    lines = [f"Results for: {query}\n"]
+    lines = [_UNTRUSTED_BANNER, f"Results for: {query}\n"]
     for i, item in enumerate(items[:n], 1):
         title = _normalize(_strip_tags(item.get("title", "")))
         snippet = _normalize(_strip_tags(item.get("content", "")))
@@ -230,10 +230,11 @@ class WebSearchTool(Tool):
 
     name = "web_search"
     description = (
-        "Search the web. Returns titles, URLs, and snippets. "
+        "Search the public web for current information. Returns titles, URLs, and snippets. "
+        "Send only the public search terms needed, never secrets or private context. "
         "count defaults to 5 (max 10). "
         "Some providers support timeRange, authLevel, and queryRewrite. "
-        "Use web_fetch to read a specific page in full."
+        "Use web_fetch to verify a source when necessary and cite the returned source URLs."
     )
 
     config_key = "web"
@@ -712,25 +713,32 @@ class WebSearchTool(Tool):
 
     async def _search_duckduckgo(self, query: str, n: int) -> str:
         try:
-            # Note: duckduckgo_search is synchronous and does its own requests
-            # We run it in a thread to avoid blocking the loop
             from ddgs import DDGS
+            from ddgs.exceptions import TimeoutException
+        except ImportError:
+            return "Error: DuckDuckGo search is unavailable because ddgs is not installed."
 
-            ddgs = DDGS(timeout=10)
-            raw = await asyncio.wait_for(
-                asyncio.to_thread(ddgs.text, query, max_results=n),
-                timeout=self.config.timeout,
-            )
-            if not raw:
-                return f"No results for: {query}"
+        timeout = self.config.timeout
+        proxy = self.proxy
+
+        def search() -> list[dict[str, Any]]:
+            return DDGS(proxy=proxy, timeout=min(10, timeout)).text(query, max_results=n)
+
+        try:
+            raw = await asyncio.wait_for(asyncio.to_thread(search), timeout=timeout)
             items = [
                 {"title": r.get("title", ""), "url": r.get("href", ""), "content": r.get("body", "")}
                 for r in raw
             ]
             return _format_results(query, items, n)
+        except (TimeoutError, TimeoutException):
+            return "Error: DuckDuckGo search timed out. Retry later or check the network and proxy."
         except Exception as e:
-            logger.warning("DuckDuckGo search failed: {}", e)
-            return f"Error: DuckDuckGo search failed ({e})"
+            logger.warning("DuckDuckGo search failed ({})", type(e).__name__)
+            return (
+                "Error: DuckDuckGo search failed. Check network access and tools.web.proxy, "
+                "or configure another web search provider."
+            )
 
     async def _search_bocha(self, query: str, n: int, freshness: str = "noLimit") -> str:
         api_key = self.config.api_key or os.environ.get("BOCHA_API_KEY", "")

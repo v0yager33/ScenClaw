@@ -56,6 +56,7 @@ from .compiler import (
     _platform_types,
     _position,
     _route_position,
+    _route_points,
 )
 from .linter import lint_project
 from .schemas import (
@@ -179,7 +180,7 @@ def _render_platform_instance(
         ]
     if platform.route:
         lines.append("   route")
-        for point in platform.route:
+        for point in _route_points(platform):
             lines.append(f"      position {_route_position(point)}")
         lines.append("   end_route")
     # 交战脚本: 这个平台作为 shooter 的所有 engagement
@@ -213,6 +214,9 @@ def _render_event_output() -> str:
         + "   enable SENSOR_DETECTION_ATTEMPT\n"
         + "   enable SENSOR_TRACK_INITIATED\n"
         + "   enable WEAPON_FIRED\n"
+        + "   enable WEAPON_HIT\n"
+        + "   enable PLATFORM_BROKEN\n"
+        + "   enable PLATFORM_DELETED\n"
         + "end_event_output\n"
         + "\n"
         + "event_pipe\n"

@@ -78,10 +78,12 @@ class AfsimOrchestrator(ReActEngine):
     """复用 ReAct 的工具/记忆接口，五种策略使用同一个受控执行器。"""
 
     SYSTEM = (
-        "你是 AFSIM 工具编排器。只输出一个 JSON 对象。依据来源 COA 和真实工具反馈，"
-        "不得改写实体、任务、坐标或执行范围，不得捏造验证或仿真结果。"
-        "动作格式为 {\"action\":\"generate|validate|analyze|fix|recall|reflect|stop\","
-        "\"input\":{}}；fix 只传真实问题的 rule_id，不可编造 issue。"
+        "你是 AFSIM 工具编排器。只输出一个紧凑 JSON 对象，严格遵循当前 phase 的"
+        "instructions 和 response_contract；并非每个阶段都返回动作，禁止套用其他阶段格式。"
+        "依据来源 COA 和真实工具反馈，不得改写实体、任务、坐标或执行范围，"
+        "不得捏造验证或仿真结果。理由和证据简短，不复述整份COA或逐条长篇推演。"
+        "fix 只传 state.issues 中真实问题的 rule_id；审查检查项 id 不是 rule_id。"
+        "每个 fix 只修一个当前问题并自动重新验证，同一规则多条问题可重复 fix。"
         "生成器使用服务提供的完整上下文，不需要复述参数。停止前必须验证当前产物。"
     )
 
@@ -130,6 +132,8 @@ class AfsimOrchestrator(ReActEngine):
             "has_code": bool(self._current_code.strip()),
             "score": self._current_score, "errors": self._current_errors,
             "issues": self._current_issues, "validated": self._validated(),
+            "allowed_fix_rules": sorted({i["rule"] for i in self._current_issues
+                                         if isinstance(i.get("rule"), str)}),
             "review_required": self.review_required,
             "current_review_valid": bool(self.review_hash) and self.review_hash == _hash(self._current_code),
             "verification_report": self.verification_report,
@@ -177,12 +181,51 @@ class AfsimOrchestrator(ReActEngine):
         if event == "candidate":
             self.candidate_history.append(row)
 
+    def _response_contract(self, phase: str) -> dict:
+        formats = {
+            "route": '{"strategy":"允许策略或keep","reason":"简短理由"}',
+            "self-ask:decompose": '{"questions":[{"id":"q1","question":"子问题","depends_on":[]}]}',
+            "self-ask:answer": '{"answer":"简短回答"}',
+            "step-back:abstract": '{"principles":["简短原则"]}',
+            "verify:checklist": '{"checks":[{"id":"C1","criterion":"来源静态约束"}]}',
+            "verify:review": '{"checks":[{"id":"清单中的id","status":"pass|fail|unknown","evidence":"短证据"}],"actions":[]}',
+            "breadth:candidates": '{"candidates":[{"actions":[动作]}]}',
+        }
+        contract = {"format": formats.get(phase, '{"thought":"简短理由","actions":[动作]}')}
+        if phase == "self-ask:decompose":
+            contract["questions_count"] = "1–3"
+        elif phase == "step-back:abstract":
+            contract["principles_count"] = "1–8"
+        elif phase == "verify:checklist":
+            contract["checks_count"] = "1–8；顶层checks，不得嵌套在action/input下"
+        if phase.endswith(":act") or phase.endswith(":synthesize") or phase in {
+                "verify:review", "breadth:candidates"}:
+            branch = phase in {"verify:review", "breadth:candidates"}
+            names = BRANCH_ACTIONS if branch else ACTIONS
+            contract["allowed_actions"] = sorted(names)
+            contract["actions_count"] = "0–3" if phase == "verify:review" else "1–3"
+            contract["action_format"] = '{"action":"允许动作名","input":{}}'
+            contract["action_inputs"] = {name: fields for name, fields in {
+                "generate": {}, "validate": {}, "analyze": {}, "stop": {},
+                "fix": {"rule_id": "仅state.allowed_fix_rules中的单个值"},
+                "recall": {"rule_id": "字符串，可省略", "context": "字符串，可省略"},
+                "reflect": {"key_lessons": ["经验"]},
+            }.items() if name in names}
+            if branch:
+                contract["forbidden_actions"] = ["generate", "reflect", "stop"]
+            if phase == "breadth:candidates":
+                contract["candidates_count"] = f"1–{self.options.breadth_width}"
+                contract["required_per_candidate"] = "至少一个fix；可重复同一rule_id以修复多条问题"
+        return contract
+
     def _ask(self, phase: str, instructions: str, data: dict,
              check: Callable[[dict], Any]) -> Any:
+        contract = self._response_contract(phase)
         messages = [
             {"role": "system", "content": self.SYSTEM},
             {"role": "user", "content": json.dumps(
-                {"phase": phase, "instructions": instructions, **data}, ensure_ascii=False)},
+                {"phase": phase, "instructions": instructions, "response_contract": contract,
+                 **data}, ensure_ascii=False)},
         ]
         for attempt in range(2):
             if self.llm_calls >= self.options.max_llm_calls:
@@ -204,10 +247,12 @@ class AfsimOrchestrator(ReActEngine):
                 self._note("format_error", phase=phase, error=str(exc), response=text)
                 if attempt:
                     raise OrchestrationError("format_error", str(exc)) from exc
-                messages.extend([
-                    {"role": "assistant", "content": text},
-                    {"role": "user", "content": f"格式错误：{exc}。按约定重写 JSON，不改变任务范围。"},
-                ])
+                messages.append({"role": "user", "content": json.dumps({
+                    "phase": phase, "format_error": str(exc), "instructions": instructions,
+                    "response_contract": contract,
+                    "retry_instruction": "重新输出本阶段完整紧凑JSON，缩短理由和证据；"
+                                         "不要复制之前的错误结构，不改变任务范围。",
+                }, ensure_ascii=False)})
         raise AssertionError("不可达分支")
 
     @staticmethod
@@ -226,7 +271,7 @@ class AfsimOrchestrator(ReActEngine):
                 raise ValueError("动作不在允许集合内")
             name = item["action"]
             if branch and name not in BRANCH_ACTIONS:
-                raise ValueError("候选分支只允许修复、验证和只读查询")
+                raise ValueError(f"候选禁止动作 {name}；只允许 fix/validate/analyze/recall")
             inputs = item.get("input", {})
             if not isinstance(inputs, dict) or set(inputs) - fields[name]:
                 raise ValueError(f"{name} 包含不允许的输入字段")
@@ -372,7 +417,9 @@ class AfsimOrchestrator(ReActEngine):
                 raise ValueError("thought 必须是字符串")
             return thought, self._actions(payload)
         self.last_thought, actions = self._ask(
-            phase, "根据真实观察决定下一步，返回 {thought:简短决策理由,actions:[动作,...]}，最多3个。",
+            phase, "根据真实观察决定下一步，返回 {thought:简短理由,actions:[动作,...]}，1–3个。"
+                   "优先完成生成和验证，可在一轮组合动作；fix只引用当前真实rule_id，"
+                   "自动复验后若同一规则仍有问题，可再次fix。不要编造审查ID作为规则。",
             {"task": task, "source": self._context, "state": self._state(), **(extra or {})}, check)
         self._execute(actions)
 
@@ -429,7 +476,8 @@ class AfsimOrchestrator(ReActEngine):
                         or any(not isinstance(p, str) or not p.strip() for p in principles)):
                     raise ValueError("principles 必须有1–8条非空原则")
                 return principles
-            principles = self._ask("step-back:abstract", "先提炼全局约束，返回 {principles:[...]}。",
+            principles = self._ask("step-back:abstract", "先提炼1–8条简短全局约束，返回顶层"
+                                  "{principles:[...]}，合并同类项，不返回actions。",
                 {"task": task, "source": self._context, "state": self._state()}, check)
             self.work["step-back"] = {"principles": principles, "cycle": self.cycle}
         self._decision("step-back:act", task, self.work["step-back"])
@@ -451,8 +499,10 @@ class AfsimOrchestrator(ReActEngine):
                     raise ValueError("检查项 id 重复")
                 return checks
             self.work["verify"] = self._ask("verify:checklist", (
-                "独立根据COA列检查项，不查看候选代码；返回 {checks:[{id,criterion}]}。"
-                "只审查静态产物和来源一致性，不宣称已运行仿真。"),
+                "独立根据COA列1–8项简短检查，合并同类项。只返回顶层"
+                "{checks:[{id,criterion}]}，id唯一，不返回action/input，不查看候选代码。"
+                "只审查静态产物和来源一致性，不宣称已运行仿真；"
+                "能力未实现仍须如实记录，不能用静态满分替代需求完整性。"),
                 {"task": task, "source": self._context}, checklist)
         self._ensure_baseline()
         expected = {c["id"] for c in self.work["verify"]}
@@ -470,10 +520,18 @@ class AfsimOrchestrator(ReActEngine):
             actions = self._actions(payload) if payload.get("actions") else []
             if any(a["action"] not in BRANCH_ACTIONS for a in actions):
                 raise ValueError("审查修正只允许真实问题修复和只读查询")
+            rules = {i.get("rule") for i in self._current_issues}
+            if any(a["action"] == "fix" and a["input"]["rule_id"] not in rules for a in actions):
+                raise ValueError(f"fix只能引用当前真实规则 {sorted(r for r in rules if r)}，"
+                                 "不能引用检查项id；没有真实问题则actions=[]")
             return checks, actions
         checks, actions = self._ask("verify:review", (
-            "独立对照清单和真实验证逐项审查。返回 {checks:[{id,status,evidence}],actions:[]}。"
-            "有问题时可提出针对真实rule_id的修复；无法确认用unknown。分数只来自工具。"),
+            "独立对照清单和真实验证审查全部id，status只能为pass/fail/unknown。"
+            "返回 {checks:[{id,status,evidence}],actions:[]}；每条证据尽量不超过120字，"
+            "不抄长代码。actions可为空或最多3个fix/validate/analyze/recall；"
+            "禁止generate/reflect/stop。fix只引用state.allowed_fix_rules，不是清单id；"
+            "不存在可修复真实问题时actions=[]，如实fail/unknown，不编造规则。"
+            "缺失的阶段/任务能力不能因警告或注释而判为已实现。分数只来自工具。"),
             {"task": task, "source": self._context, "checklist": self.work["verify"],
              "state": self._state(include_code=True)}, review)
         self.review_hash = _hash(self._current_code)
@@ -483,6 +541,10 @@ class AfsimOrchestrator(ReActEngine):
                                     "runtime_verified": False}
         self._note("review", report=self.verification_report)
         self._execute(actions)
+        if (not self.review_passed and self.review_hash == _hash(self._current_code)
+                and not self._current_issues):
+            raise OrchestrationError("review_unconfirmed",
+                                     "来源审查未通过，当前工具没有可修复的静态问题；保留审查证据")
 
     def _breadth(self, task: str) -> None:
         self._ensure_baseline()
@@ -494,8 +556,11 @@ class AfsimOrchestrator(ReActEngine):
                 raise ValueError(f"candidates 数量必须是1–{self.options.breadth_width}")
             return [self._actions(item, branch=True) for item in items]
         variants = self._ask("breadth:candidates", (
-            "从同一基线提出不同修复顺序或问题子集，返回 {candidates:[{actions:[...]}]}。"
-            "每个最多3个动作；只修复真实rule_id，不修改来源参数，不重复generate。"),
+            f"从同一基线提出1–{self.options.breadth_width}个不同修复顺序或问题子集，"
+            "返回顶层 {candidates:[{actions:[...]}]}。每个候选1–3个动作且至少一个fix，"
+            "只能用fix/validate/analyze/recall，禁止generate/reflect/stop。"
+            "只修复state.allowed_fix_rules，不修改来源参数；一个fix只处理一条问题并自动复验，"
+            "同一规则有多个问题时可在同一候选重复fix以清零。无需额外stop或reflect。"),
             {"task": task, "state": self._state(), "width": self.options.breadth_width}, candidates)
         base = self._current_code
         best_rank = (self._current_errors, -self._current_score, 0)

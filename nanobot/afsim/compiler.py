@@ -77,6 +77,44 @@ def _route_position(point: RoutePointIR) -> str:
     return value
 
 
+def _route_points(platform: PlatformIR) -> list[RoutePointIR]:
+    """返回真正写进 AFSIM 的航路点列表。
+
+    AFSIM 的行为 (2.9.0 实测, 官方 demo ``2v2_air_movers.txt`` 也是同一写法):
+    平台一旦带 ``route``, mover 就从**第一个航路点**出发, 平台级 ``position`` 只是
+    等价于第一航路点、不会额外插在航路之前。也就是说::
+
+        platform p TYPE
+           position A          # 实际被忽略
+           route
+              position B       # 平台从这里起飞
+           end_route
+
+    而 IR 的语义是 ``position`` = 初始位置。若不补一个航路点, 生成的想定会让飞机
+    直接出现在第一个航路点, 丢掉从初始位置到该点的进场航段 (12v12 场景里表现为
+    双方 240 km 对头进场变成相邻起飞、几何全错)。
+
+    这里在航路不从初始位置开始时, 把初始位置作为 0 号航路点补上。速度沿用首段,
+    航向用平台初始航向, 保证第一段有确定的运动参数。
+    """
+    if not platform.route:
+        return []
+    first = platform.route[0]
+    same_spot = (
+        abs(first.position.latitude_deg - platform.position.latitude_deg) < 1e-6
+        and abs(first.position.longitude_deg - platform.position.longitude_deg) < 1e-6
+        and abs(first.position.altitude_m - platform.position.altitude_m) < 1e-3
+    )
+    if same_spot:
+        return list(platform.route)
+    start = RoutePointIR(
+        position=platform.position,
+        speed_mps=first.speed_mps,
+        heading_deg=platform.heading_deg,
+    )
+    return [start, *platform.route]
+
+
 def _platform_type_key(platform: PlatformIR) -> str:
     """统一两种输出的类型名；IR 型号是标签，不是已加载的 AFSIM 父类型。"""
     if platform.mover_type:
@@ -139,6 +177,7 @@ class AfsimCompiler:
             number=_number,
             position=_position,
             route_position=_route_position,
+            route_points=_route_points,
             platform_type_key=_platform_type_key,
             fire_script=_fire_script,
         )

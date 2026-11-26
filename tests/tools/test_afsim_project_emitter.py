@@ -583,11 +583,35 @@ def test_project_rejects_symlink_escape_before_writing(tmp_path: Path) -> None:
     root.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    (root / "platforms").symlink_to(outside, target_is_directory=True)
+    try:
+        (root / "platforms").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows未授予创建真实symlink的权限；路径解析边界另有离线测试")
+        raise
     with pytest.raises(CompileError, match="越界"):
         write_project(_minimal_scenario(), root)
     assert list(outside.iterdir()) == []
     assert not (root / "main.txt").exists()
+
+
+def test_project_rejects_resolved_escape_without_symlink_privilege(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "scenario"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_resolve = Path.resolve
+
+    def resolve(path, *args, **kwargs):
+        if path.is_relative_to(root / "platforms"):
+            return outside / path.relative_to(root / "platforms")
+        return real_resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    with pytest.raises(CompileError, match="越界"):
+        write_project(_minimal_scenario(), root)
+    assert list(outside.iterdir()) == []
+    assert list(root.iterdir()) == []
 
 
 @pytest.mark.parametrize("path", ["../outside.txt", "/tmp/outside.txt", "C:/outside.txt"])

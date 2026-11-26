@@ -208,6 +208,10 @@ print(result["strategy_history"])
 
 breadth 按动作序列和产物 hash 去重，依次按错误更少、得分更高、改动更少择优；不优于基线就保留基线。候选不能覆盖来源 COA、实体、任务、坐标及执行范围；只有被采用分支的修复记录进入长期记忆。所有模型模式沿用 `~/.nanobot/afsim_memory.json`，每次运行仅持久化一次反思。
 
+模型回复须符合当前阶段的 `response_contract`，不是每个阶段都使用动作格式。`fix.rule_id` 只接受当前验证问题中的真实规则，不接受审查检查项 ID；一个 fix 修一条问题并自动复验，同一规则多条问题可连续修复。来源审查不通过且没有工具可修复的静态问题时，返回 `review_unconfirmed` 并保留证据，不继续空耗调用预算。
+
+生成器保留原呼号到平台标识符的映射；部署坐标只采用来源中唯一关联的参考点，缺失或歧义时警告，不复用任意第一个目标。推断坐标标明置信度。COA 阶段触发、任务行为、效果评估及决策分支尚未实现的部分会明确列出；组件定义和注释不等于行为实现。
+
 成功要求非空当前产物已被真实静态验证、达到目标分数且错误为零。verify 还要求当前版本独立审查通过；代码变更会使旧验证和审查失效，切换策略也不能绕过已经启用的审查要求。`verification_report` 的 `source=model_review` 只是补充意见，不是 AFSIM 仿真结果；未完成会标注 `review_unconfirmed`。输出始终为 `validation_scope=scenario_static_rules`、`runtime_verified=false`，需自行用 `mission.exe` 实跑确认。
 
 保留 classic 的 `converged / rounds / history / score_trajectory`，以及 react 的 `success / total_steps / trajectory / reflections / memory_stats`。各模式统一返回 `requested_mode`、`selected_strategy`、`strategy_history`（周期、策略、理由、是否切换）、`termination_reason`、`llm_calls`、`budget` 和 `verification_report`。
@@ -263,9 +267,10 @@ breadth 按动作序列和产物 hash 去重，依次按错误更少、得分更
 # 多策略专项测试：假 LLM 和受控工具，不读密钥，禁止网络
 .venv/bin/python -m pytest -q tests/tools/test_afsim_orchestrator.py
 
-# 相关回归；排除已知 Mock 漂移、会误请求真实 API 的用例
-.venv/bin/python -m pytest -q tests/tools/test_afsim_*.py tests/tools/test_nl_scenario_*.py \
-  -k "not test_deepseek_client_sends_reasoning_effort_only_when_set"
+# 相关离线回归；HTTP Mock 已修复，无需排除 reasoning_effort 用例
+.venv/bin/python -m pytest -q tests/tools/test_afsim_orchestrator.py \
+  tests/tools/test_afsim_project_emitter.py tests/tools/test_nl_scenario_planner.py \
+  tests/test_trajectory.py
 
 # 端到端 smoke: 收敛性、lint/验证器、重复编译确定性
 .venv/bin/python scripts/smoke_nl_to_afsim.py --keep
@@ -274,9 +279,9 @@ breadth 按动作序列和产物 hash 去重，依次按错误更少、得分更
 .venv/bin/python scripts/bench_nl_generality.py --workers 4 --out bench_result.json
 ```
 
-Windows 下将命令中的 `.venv/bin/python` 换为 `.venv\Scripts\python.exe`。后两条 smoke/基准命令会调用真实 API，不属于默认离线测试。`tests/tools/test_afsim_scenario_regression.py` 中依赖真实 AFSIM 语料的用例在语料目录不存在时自动跳过；Windows 缺少 symlink 权限时，项目输出安全测试可能出现既有权限失败，需单独报告。
+Windows 下将命令中的 `.venv/bin/python` 换为 `.venv\Scripts\python.exe`。后两条 smoke/基准命令会调用真实 API，不属于默认离线测试。依赖真实 AFSIM 语料的用例在语料目录不存在时自动跳过；Windows 未授予 symlink 创建权限（WinError 1314）时，仅真实 symlink 用例跳过，无需权限的路径解析越界测试仍执行。轨迹 flush 使用可写句柄；同一采集实例的事件时间戳相同时，以 sequence 确认先后，避免漏掉修复依赖，不降低来源或证据校验。
 
-### 多策略真实 API 小样本实测（2026-11-25）
+### 多策略真实 API 小样本实测：修复前（2026-11-25）
 
 使用 `deepseek-flash`、`simplified_sead.md`，每例限制 `max_rounds=4`、`max_llm_calls=8`、`max_tokens=4096`、`timeout_s=90`、`breadth_width=3`、`target_score=85`。隔离长期记忆，使用真实生成器、静态验证器和确定性修复库；只对受控故障例的生成结果追加两个多余结束标记，不修改 COA。两组共 40 次真实 HTTP 调用，不包含 `mission.exe` 仿真。
 
@@ -295,4 +300,33 @@ Windows 下将命令中的 `.venv/bin/python` 换为 `.venv\Scripts\python.exe`�
 
 受控故障基线为 80 分、2 条真实 `SYN_001` 错误：breadth 两次输出含禁止动作的候选，2 次调用后 `format_error`，没有候选被执行；verify 两次未返回顶层检查清单，生成前即 `format_error`；hybrid 在 8 次调用中由 react 切换到 breadth，实际修复一条错误、提高到 90 分 / 1 错误，但候选格式违规后预算耗尽。该组 0/3 成功。
 
-这些是单样本、有限预算结果，不是策略成功率基准。当前 verify/breadth/hybrid 在上述实测中未完成故障修复；提示词协议遵循和来源一致性修复能力仍有限，不能据离线测试通过或静态满分声称全部模式真实跑通。
+以上为修复前的单样本、有限预算结果，不是策略成功率基准；保留作为对照，不代表修复后的运行结果。
+
+### 本地修复与真实 API 复测（2026-11-25）
+
+修复后，AFSIM/NL、轨迹、工具加载/注册及上下文相关离线回归合计 **616 passed / 14 skipped**；修改文件 Ruff 与 `git diff --check` 通过。跳过项涉及缺失的真实语料、无权限创建真实 symlink，以及未安装兄弟仓库时的跨仓契约比对。新增回归覆盖阶段协议、重复规则修复、候选择优、坐标/呼号一致性、生成确定性、Windows flush 与相同时间戳下的依赖/恢复。
+
+真实复测沿用上述每例预算，原正常/故障样例不修改 COA，另加一个独立的合成静态布设样例验证 verify 正向路径。共 **32 次 HTTP 调用**，长期记忆隔离，未运行 `mission.exe`。
+
+| 正常样例模式 | 模型调用 | 耗时（秒） | 实际结果 |
+|---|---:|---:|---|
+| classic | 0 | 0.30 | 静态成功，100 分 / 0 错误 |
+| react | 2 | 5.89 | 静态成功，100 分 / 0 错误 |
+| self-ask | 5 | 20.98 | 静态成功，100 分 / 0 错误 |
+| step-back | 2 | 7.39 | 静态成功，本次无格式重试 |
+| verify | 2 | 13.39 | `review_unconfirmed`；如实指出阶段/任务/效果/决策能力缺口 |
+| breadth | 0 | 0.44 | 基线静态成功，未搜索候选 |
+| auto | 4 | 15.56 | 首轮选择 step-back，此后固定，静态成功 |
+| hybrid | 2 | 5.61 | 选择 react，静态成功；本例无需切换 |
+
+正常组 7/8 静态成功，共 17 次调用。完整 SEAD 的 verify 未确认是需求能力缺口，不是格式错误；不以静态满分替代完整性审查。
+
+| 受控故障模式 | 模型调用 | 耗时（秒） | 实际结果 |
+|---|---:|---:|---|
+| breadth | 1 | 3.73 | 两个独立候选分别得到 100/0 与 90/1；采用前者，修掉两条 `SYN_001` |
+| verify | 4 | 32.83 | 两条静态错误已修复，100/0；完整来源能力审查仍未通过，`review_unconfirmed` |
+| hybrid | 8 | 60.84 | step-back → verify，静态错误清零；最后修改后未完成重新审查，`budget_exhausted` |
+
+故障组 1/3 最终成功，共 13 次调用；静态错误均清零，但来源审查不能绕过。独立合成样例仅要求一个红方静态雷达实体及绝对坐标，不要求阶段任务、搜索或交战；verify 用 2 次调用、13.97 秒完成审查，静态复验 100/0。它不是原 SEAD 的缩减替代结果。
+
+所有最终产物另行静态复验均为 100 分、0 错误；所有结果仍是 `runtime_verified=false`。本次无格式错误或截断，但小样本不保证其他输入的模型协议遵循，也不保证 hybrid 在小预算内完成全部审查。

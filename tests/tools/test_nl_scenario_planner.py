@@ -1595,11 +1595,16 @@ def test_deepseek_client_sends_reasoning_effort_only_when_set(monkeypatch) -> No
             200, json={"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}
         )
 
-    real_client = httpx.Client
+    real_client = react_engine.Client
     monkeypatch.setattr(
-        react_engine.httpx, "Client",
+        react_engine, "Client",
         lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
     )
+
+    def forbid_network(*args, **kwargs):
+        raise AssertionError("离线客户端测试禁止真实HTTP传输")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", forbid_network)
     messages = [{"role": "user", "content": "hi"}]
     monkeypatch.delenv("DEEPSEEK_REASONING_EFFORT", raising=False)
     client = react_engine.DeepSeekClient(api_key="test-key")

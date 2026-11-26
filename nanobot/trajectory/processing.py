@@ -325,6 +325,17 @@ def verified_evidence(events, target_hash, call_id, *, input_hash=None, project=
     return list(evidence.values())
 
 
+def event_precedes(left, right):
+    """时间戳相同时，仅用同一采集实例的序号确认因果先后。"""
+    left_time, right_time = left.get("timestamp", ""), right.get("timestamp", "")
+    if left_time != right_time:
+        return left_time < right_time
+    left_sequence, right_sequence = left.get("sequence"), right.get("sequence")
+    return (bool(left.get("writer_id")) and left.get("writer_id") == right.get("writer_id")
+            and isinstance(left_sequence, int) and isinstance(right_sequence, int)
+            and left_sequence < right_sequence)
+
+
 def process(inputs, workdir):
     workdir = Path(workdir).expanduser().resolve()
     for source in input_roots(inputs):
@@ -514,11 +525,8 @@ def process(inputs, workdir):
                 "depends_on": [
                 ]})
             # 输入快照中有真实错误反馈时，仅监督最终修复，不改写错误上下文。
-            errors = [ r for r in trace_events if same_branch( r, start) and r.get(
-                "timestamp",
-                "") <= start.get(
-                "timestamp",
-                "")
+            errors = [ r for r in trace_events if same_branch( r, start)
+                and event_precedes(r, start)
                 and ( r[
                 "event"] in {
                 "llm_error",
@@ -575,13 +583,7 @@ def process(inputs, workdir):
             and other[
             "id"] != sample[
             "id"]
-            and other[
-            "events"][
-            0][
-            "timestamp"] < sample[
-            "events"][
-            0][
-            "timestamp"]
+            and event_precedes(other["events"][0], sample["events"][0])
             and other[
             "artifact_hash"] in history_hashes]
         sample[
@@ -602,13 +604,7 @@ def process(inputs, workdir):
             "project"],
             sample[
             "trace_id"])]
-            if e.get(
-            "timestamp",
-            "") > sample[
-            "events"][
-            -1].get(
-            "timestamp",
-            "")
+            if event_precedes(sample["events"][-1], e)
             and ( e.get(
             "run_id") == sample[
             "run_id"]
@@ -797,7 +793,9 @@ def repair(workdir):
             continue
         if revisions:
             failed_sources.add((source["project"], source["call_id"]))
-        revisions.sort(key=lambda row: (row["status"] == "verified", row["events"][-1]["timestamp"]), reverse=True)
+        revisions.sort(key=lambda row: (row["status"] == "verified", row["events"][-1]["timestamp"],
+                                        row["events"][-1].get("writer_id", ""),
+                                        row["events"][-1].get("sequence", 0)), reverse=True)
         result = None
         for revision in revisions:
             related = {event: revision["artifact_hash"] for event in revision["source_event_ids"]}

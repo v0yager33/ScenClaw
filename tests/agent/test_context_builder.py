@@ -207,6 +207,9 @@ class TestBundledToolContract:
         assert "# Tool Usage Notes" in prompt
         assert "## General Tool Contract" in prompt
         assert "Do not use `exec` as a universal workaround" in prompt
+        assert "Use `web_search` before answering an explicit request" in prompt
+        assert "cite the actual source URLs used" in prompt
+        assert "Do not invent sources" in prompt
 
 
 # ---------------------------------------------------------------------------
