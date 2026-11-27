@@ -22,6 +22,7 @@ which callers persist, is never modified.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -43,6 +44,7 @@ from nanobot.utils.helpers import (
     truncate_text,
 )
 from nanobot.utils.prompt_templates import render_template
+from nanobot.utils.runtime import resolve_llm_timeout_s
 
 _TRANSCRIPTS_DIR = ".nanobot/transcripts"
 # Fold at least this many messages and this share of the budget; anything
@@ -181,6 +183,7 @@ class ContextCompactor:
         workspace: Path | None = None,
         session_key: str | None = None,
         retry_mode: str = "standard",
+        llm_timeout_s: float | None = None,
     ) -> None:
         self.provider = provider
         self.model = model
@@ -191,6 +194,7 @@ class ContextCompactor:
         self.workspace = workspace
         self.session_key = session_key
         self.retry_mode = retry_mode
+        self.llm_timeout_s = llm_timeout_s
         self.summary: str | None = None
         self.upto = 0
         self.folded = 0
@@ -294,7 +298,8 @@ class ContextCompactor:
         system = render_template("agent/context_compact.md", strip=True, max_words=max_words)
         prompt = self._render_input(segment, self.budget - _count_tokens(system) - _PROMPT_OVERHEAD_TOKENS)
         try:
-            response = await self.provider.chat_with_retry(
+            timeout_s = resolve_llm_timeout_s(self.llm_timeout_s)
+            request = self.provider.chat_with_retry(
                 model=self.model,
                 messages=[
                     {"role": "system", "content": system},
@@ -303,6 +308,10 @@ class ContextCompactor:
                 tools=None,
                 tool_choice=None,
                 retry_mode=self.retry_mode,
+            )
+            response = (
+                await request if timeout_s is None
+                else await asyncio.wait_for(request, timeout=timeout_s)
             )
             if response.finish_reason == "error":
                 raise RuntimeError(f"LLM returned error: {response.content}")

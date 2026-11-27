@@ -67,7 +67,9 @@ def test_codex_http_friendly_error_omits_raw_body() -> None:
 
 @pytest.mark.asyncio
 async def test_codex_request_non_200_populates_http_metadata(monkeypatch) -> None:
-    original_client = httpx.AsyncClient
+    from nanobot.trajectory.http import AsyncClient
+
+    original_client = AsyncClient
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -82,7 +84,7 @@ async def test_codex_request_non_200_populates_http_metadata(monkeypatch) -> Non
         assert verify is True
         return original_client(transport=httpx.MockTransport(handler), timeout=timeout)
 
-    monkeypatch.setattr("nanobot.providers.openai_codex_provider.httpx.AsyncClient", fake_client)
+    monkeypatch.setattr("nanobot.trajectory.http.AsyncClient", fake_client)
 
     with pytest.raises(_CodexHTTPError) as caught:
         await _request_codex("https://codex.example/responses", {}, {"input": []}, verify=True)
@@ -100,7 +102,9 @@ async def test_codex_request_non_200_populates_http_metadata(monkeypatch) -> Non
 async def test_codex_request_honors_stream_idle_timeout_env(monkeypatch) -> None:
     """NANOBOT_STREAM_IDLE_TIMEOUT_S overrides the default Codex stream timeout."""
     monkeypatch.setenv("NANOBOT_STREAM_IDLE_TIMEOUT_S", "5")
-    original_client = httpx.AsyncClient
+    from nanobot.trajectory.http import AsyncClient
+
+    original_client = AsyncClient
     seen: dict[str, int] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -110,7 +114,7 @@ async def test_codex_request_honors_stream_idle_timeout_env(monkeypatch) -> None
         seen["timeout"] = timeout
         return original_client(transport=httpx.MockTransport(handler), timeout=timeout)
 
-    monkeypatch.setattr("nanobot.providers.openai_codex_provider.httpx.AsyncClient", fake_client)
+    monkeypatch.setattr("nanobot.trajectory.http.AsyncClient", fake_client)
 
     await _request_codex("https://codex.example/responses", {}, {"input": []}, verify=True)
 

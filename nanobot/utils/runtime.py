@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,20 @@ SUSTAINED_GOAL_CONTINUE_PROMPT = (
     "You have an active sustained goal. Please continue working toward the "
     "objective using your tools, or call complete_goal if the work is truly finished."
 )
+
+
+def resolve_llm_timeout_s(timeout_s: float | None = None) -> float | None:
+    """Resolve the non-streaming wall timeout; non-positive values disable it."""
+    if timeout_s is None:
+        raw = os.environ.get("NANOBOT_LLM_TIMEOUT_S", "300").strip()
+        try:
+            timeout_s = float(raw)
+        except (TypeError, ValueError):
+            timeout_s = 300.0
+    if timeout_s <= 0:
+        return None
+    # NaN / infinity must not silently turn the finite default into an unbounded wait.
+    return timeout_s if math.isfinite(timeout_s) else 300.0
 
 
 def empty_tool_result_message(tool_name: str) -> str:

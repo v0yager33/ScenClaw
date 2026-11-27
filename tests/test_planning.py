@@ -166,7 +166,20 @@ def test_versions_conflict_boundaries_and_immutability(tmp_path):
         store.get(tmp_path, "../other")
     with pytest.raises(PlanningClientError):
         store.path(tmp_path, "../outside")
-    (other / ".nanobot").symlink_to(tmp_path / ".nanobot", target_is_directory=True)
+
+
+def test_symlinked_workspace_is_rejected(tmp_path):
+    store = PlanningStore()
+    detail = completed(store, tmp_path)
+    plan_id = detail["plan"]["plan_id"]
+    other = tmp_path / "other"
+    other.mkdir()
+    try:
+        (other / ".nanobot").symlink_to(tmp_path / ".nanobot", target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows account lacks the privilege to create symbolic links")
+        raise
     with pytest.raises(PlanningClientError, match="路径"):
         store.get(other, plan_id)
 

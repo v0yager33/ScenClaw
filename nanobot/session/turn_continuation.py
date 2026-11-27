@@ -7,6 +7,7 @@ continuation is allowed and, when it is, queue the next turn directly.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from typing import Any, Mapping, MutableMapping
 
@@ -117,24 +118,29 @@ async def maybe_continue_turn(ctx: Any) -> bool:
         run_started_at=getattr(ctx, "visible_run_started_at", None),
     )
     content = _goal_continuation_prompt(ctx.session.metadata)
-    messages = _strip_terminal_assistant(ctx.all_messages, ctx.final_content)
-    _increment_goal_continuation_round(ctx.session.metadata)
+    continuation = dataclasses.replace(
+        ctx.msg,
+        sender_id=_GOAL_CONTINUATION_SENDER,
+        content=content,
+        media=[],
+        metadata=metadata,
+        session_key_override=ctx.session_key,
+    )
+    try:
+        ctx.pending_queue.put_nowait(continuation)
+    except asyncio.QueueFull:
+        # The runner may have exhausted its injection budget. Never wait for
+        # that same runner to make room, or evict a queued user message.
+        if getattr(ctx, "deferred_continuation", None) is not None:
+            return False
+        ctx.deferred_continuation = continuation
 
+    _increment_goal_continuation_round(ctx.session.metadata)
     logger.info("Turn budget reached; scheduling internal continuation")
     ctx.msg.metadata[INTERNAL_CONTINUATION_PENDING_META] = True
+    ctx.all_messages = _strip_terminal_assistant(ctx.all_messages, ctx.final_content)
     ctx.final_content = ""
-    ctx.all_messages = messages
     ctx.suppress_response = True
-    await ctx.pending_queue.put(
-        dataclasses.replace(
-            ctx.msg,
-            sender_id=_GOAL_CONTINUATION_SENDER,
-            content=content,
-            media=[],
-            metadata=metadata,
-            session_key_override=ctx.session_key,
-        )
-    )
     return True
 
 

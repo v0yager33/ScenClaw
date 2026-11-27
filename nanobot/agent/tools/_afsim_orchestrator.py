@@ -517,7 +517,10 @@ class AfsimOrchestrator(ReActEngine):
                         or not isinstance(item.get("evidence"), str) or not item["evidence"].strip()):
                     raise ValueError("检查结论需独立 id、pass/fail/unknown 和证据")
                 ids.add(item["id"])
-            actions = self._actions(payload) if payload.get("actions") else []
+            raw_actions = payload.get("actions")
+            if not isinstance(raw_actions, list) or len(raw_actions) > 3:
+                raise ValueError("actions 必须是0–3项的列表")
+            actions = self._actions(payload) if raw_actions else []
             if any(a["action"] not in BRANCH_ACTIONS for a in actions):
                 raise ValueError("审查修正只允许真实问题修复和只读查询")
             rules = {i.get("rule") for i in self._current_issues}

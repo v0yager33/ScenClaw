@@ -56,10 +56,12 @@ def jsonable(value: Any) -> Any:
         return {"encoding": "base64", "data": base64.b64encode(value).decode("ascii")}
     if dataclasses.is_dataclass(value):
         return jsonable(dataclasses.asdict(value))
-    if hasattr(value, "model_dump"):
+    # Only invoke serializers declared by the type. Dynamic attribute proxies
+    # (including test doubles) may invent model_dump and return another proxy.
+    if callable(getattr(type(value), "model_dump", None)):
         return jsonable(value.model_dump(mode="json"))
-    if hasattr(type(value), "to_dict"):
-        return jsonable(type(value).to_dict(value))
+    if callable(getattr(type(value), "to_dict", None)):
+        return jsonable(value.to_dict())
     return str(value)
 
 

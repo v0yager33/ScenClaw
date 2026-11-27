@@ -235,6 +235,8 @@ def test_test_mcp_preset_connects_and_reports_tools(
         return {"playwright": FakeStack()}
 
     monkeypatch.setattr("nanobot.agent.tools.mcp.connect_mcp_servers", fake_connect)
+    # This exercises connection reporting, not host Node.js installation.
+    monkeypatch.setattr("nanobot.webui.mcp_presets_api.shutil.which", lambda _command: "test-npx")
 
     payload = asyncio.run(mcp_presets_test_action({"name": ["playwright"]}))
 

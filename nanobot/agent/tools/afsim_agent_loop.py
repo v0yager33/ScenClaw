@@ -26,11 +26,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from nanobot.agent.tools.base import Tool
-
 
 # ═══════════════════════════════════════════════════════
 # 数据结构
@@ -189,20 +189,18 @@ class ErrorDependencyGraph:
         # 初始化
         scores = [1.0 / n] * n
 
+        out_weights = [sum(w for _, w in reverse_adj[i]) for i in range(n)]
         for _ in range(iterations):
-            new_scores = [0.0] * n
-            for i in range(n):
-                rank = (1 - damping) / n
-                for src, weight in reverse_adj.get(i, []):
-                    # src 指向 i 的权重
-                    out_weight_sum = sum(w for _, w in reverse_adj.get(src, []))
-                    if out_weight_sum > 0:
-                        rank += damping * scores[src] * (weight / out_weight_sum)
-                    else:
-                        rank += damping * scores[src] / n
-                new_scores[i] = rank
+            dangling_mass = sum(scores[i] for i in range(n) if not out_weights[i])
+            base = (1 - damping + damping * dangling_mass) / n
+            new_scores = [base] * n
+            for effect in range(n):
+                if out_weights[effect]:
+                    for cause, weight in reverse_adj[effect]:
+                        new_scores[cause] += (
+                            damping * scores[effect] * weight / out_weights[effect]
+                        )
 
-            # 归一化
             total = sum(new_scores)
             if total > 0:
                 new_scores = [s / total for s in new_scores]
@@ -715,6 +713,7 @@ class AgentLoop:
         end_time: int = 21600,
     ) -> LoopResult:
         """执行完整的 Agent Loop。"""
+        self.history = []
 
         # Round 0: 初始生成
         gen_output = self.generate_fn(coa_data, coords, matches, scenario_name, end_time)
@@ -749,76 +748,73 @@ class AgentLoop:
 
         # Agent Loop
         for round_num in range(1, self.max_rounds + 1):
-            # 终止条件 1: 达到目标分数
-            if current_score >= self.target_score:
-                break
-
-            # 终止条件 2: 没有错误了
-            if current_errors == 0 and current_warnings <= 2:
+            # 分数达标不能掩盖错误，也不能把空产物判为成功。
+            if code.strip() and current_score >= self.target_score and current_errors == 0:
                 break
 
             # 终止条件 3: 连续无改善
             if no_improvement_count >= 2:
                 break
 
-            # Step 1: 构建错误依赖图
-            graph = ErrorDependencyGraph()
-            graph.build(current_issues)
-
-            # Step 2: 找根因
-            root_causes = graph.find_root_causes(top_k=self.top_k_fixes)
-
-            if not root_causes:
-                break  # 没有 error 可修
-
-            # Step 3: 逐个尝试修复
+            # 每次源码变化后重新验证并重建图，禁止复用旧版本的行号。
             new_code = code
+            new_score, new_errors, new_warnings = current_score, current_errors, current_warnings
+            new_issues = deepcopy(current_issues)
+            seen_codes = {code}
             actions_this_round: list[str] = []
             fixes_this_round = 0
             root_causes_fixed: list[str] = []
 
-            for node_idx, pr_score in root_causes:
-                issue = current_issues[node_idx]
-                fixed_code, action = self.fix_library.apply_fix(new_code, issue)
+            for _ in range(self.top_k_fixes):
+                graph = ErrorDependencyGraph()
+                graph.build(new_issues)
+                root_causes = graph.find_root_causes(top_k=len(new_issues))
+                for node_idx, _rank in root_causes:
+                    issue = new_issues[node_idx]
+                    fixed_code, action = self.fix_library.apply_fix(new_code, issue)
+                    if action is not None and fixed_code not in seen_codes:
+                        break
+                else:
+                    break  # 当前诊断没有可用修复，避免无效或循环变换。
 
-                if action is not None and fixed_code != new_code:
-                    new_code = fixed_code
-                    actions_this_round.append(action.description)
-                    fixes_this_round += 1
-                    root_causes_fixed.append(issue.get("rule", "unknown"))
-                    # 记录下游影响
-                    downstream = graph.get_downstream(node_idx)
-                    if downstream:
-                        actions_this_round.append(
-                            f"  └─ cascading fix: may resolve {len(downstream)} downstream issues"
-                        )
+                new_code = fixed_code
+                seen_codes.add(new_code)
+                actions_this_round.append(action.description)
+                fixes_this_round += 1
+                root_causes_fixed.append(issue.get("rule", "unknown"))
+                downstream = graph.get_downstream(node_idx)
+                if downstream:
+                    actions_this_round.append(
+                        f"  └─ cascading fix: may resolve {len(downstream)} downstream issues"
+                    )
+
+                new_val_output = self.validate_fn(new_code)
+                new_val_data = (
+                    new_val_output if isinstance(new_val_output, dict)
+                    else json.loads(new_val_output)
+                )
+                new_score = new_val_data.get("score", 0)
+                new_errors = new_val_data.get("summary", {}).get("errors", 0)
+                new_warnings = new_val_data.get("summary", {}).get("warnings", 0)
+                new_issues = deepcopy(new_val_data.get("issues", []))
+                if new_code.strip() and new_score >= self.target_score and new_errors == 0:
+                    break
 
             if fixes_this_round == 0:
                 no_improvement_count += 1
                 continue
 
-            # Step 4: 重新验证
-            new_val_output = self.validate_fn(new_code)
-            if isinstance(new_val_output, dict):
-                new_val_data = new_val_output
-            else:
-                new_val_data = json.loads(new_val_output)
-
-            new_score = new_val_data.get("score", 0)
-            new_errors = new_val_data.get("summary", {}).get("errors", 0)
-            new_warnings = new_val_data.get("summary", {}).get("warnings", 0)
-            new_issues = new_val_data.get("issues", [])
-
             # Step 5: 单调收敛检查
             if new_score >= current_score:
-                # 接受修复
+                # 接受修复，但等分且错误数未减少仍属于停滞。
+                improved = new_score > current_score or new_errors < current_errors
                 code = new_code
                 current_score = new_score
                 current_errors = new_errors
                 current_warnings = new_warnings
                 current_issues = new_issues
                 total_fixes += fixes_this_round
-                no_improvement_count = 0
+                no_improvement_count = 0 if improved else no_improvement_count + 1
             else:
                 # 回退: 修复导致分数下降
                 no_improvement_count += 1
@@ -832,7 +828,7 @@ class AgentLoop:
             ))
             score_trajectory.append(current_score)
 
-        converged = current_score >= self.target_score or current_errors == 0
+        converged = bool(code.strip()) and current_score >= self.target_score and current_errors == 0
 
         return LoopResult(
             final_code=code,
@@ -840,7 +836,7 @@ class AgentLoop:
             final_errors=current_errors,
             rounds=len(self.history) - 1,
             converged=converged,
-            history=self.history,
+            history=deepcopy(self.history),
             total_fixes_applied=total_fixes,
             score_trajectory=score_trajectory,
         )
@@ -1197,12 +1193,14 @@ def _decimal_to_dms(lat: float, lon: float) -> str:
     lat_m = int((lat_abs - lat_d) * 60)
     lat_s = round(((lat_abs - lat_d) * 60 - lat_m) * 60)
     if lat_s == 60:
-        lat_s = 0; lat_m += 1
+        lat_s = 0
+        lat_m += 1
 
     lon_d = int(lon_abs)
     lon_m = int((lon_abs - lon_d) * 60)
     lon_s = round(((lon_abs - lon_d) * 60 - lon_m) * 60)
     if lon_s == 60:
-        lon_s = 0; lon_m += 1
+        lon_s = 0
+        lon_m += 1
 
     return f"{lat_d}:{lat_m:02d}:{lat_s:02d}{lat_dir} {lon_d}:{lon_m:02d}:{lon_s:02d}{lon_dir}"

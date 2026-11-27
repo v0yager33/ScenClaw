@@ -74,6 +74,29 @@ def test_redaction_concurrency_and_permissions(recorder):
         assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in recorder.files)
 
 
+def test_jsonable_does_not_invoke_fabricated_serializers():
+    from unittest.mock import MagicMock
+
+    value = MagicMock()
+    serializer = value.model_dump
+    assert isinstance(core.jsonable(value), str)
+    serializer.assert_not_called()
+
+
+def test_jsonable_preserves_declared_serializers():
+    from pydantic import BaseModel
+
+    class Model(BaseModel):
+        content: str
+
+    class DictionaryValue:
+        def to_dict(self):
+            return {"content": "dictionary"}
+
+    assert core.jsonable(Model(content="model")) == {"content": "model"}
+    assert core.jsonable(DictionaryValue()) == {"content": "dictionary"}
+
+
 def test_disabled_has_no_files(tmp_path):
     recorder = core.Recorder("test", tmp_path / "off", False)
     assert recorder.emit("test", {"content": "value"}) is None

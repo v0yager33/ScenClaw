@@ -7,6 +7,7 @@ import dataclasses
 import os
 import time
 from contextlib import AsyncExitStack, nullcontext, suppress
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
@@ -128,6 +129,8 @@ class TurnContext:
 
     pending_queue: asyncio.Queue | None = None
     pending_summary: str | None = None
+    deferred_continuation: InboundMessage | None = None
+    on_turn_saved: Callable[[TurnContext], None] | None = None
 
     ephemeral: bool = False
     tools: ToolRegistry | None = None
@@ -426,7 +429,7 @@ class AgentLoop:
         self.provider = provider
         self.model = model
         self.context_window_tokens = context_window_tokens
-        self.runner.provider = provider
+        self.runner = AgentRunner(provider)
         self.subagents.set_provider(provider, model)
         self.subagents.context_window_tokens = context_window_tokens
         self.consolidator.set_provider(provider, model, context_window_tokens)
@@ -974,6 +977,13 @@ class AgentLoop:
         gate = self._concurrency_gate or nullcontext()
 
         pending: asyncio.Queue | None = None
+        saved_ctx: TurnContext | None = None
+        cron_completed = False
+
+        def _on_turn_saved(ctx: TurnContext) -> None:
+            nonlocal saved_ctx
+            saved_ctx = ctx
+
         try:
             async with lock, gate:
                 # Only the task that owns the session lock may publish the
@@ -1016,6 +1026,7 @@ class AgentLoop:
                     response = await self._process_message(
                         msg, on_stream=on_stream, on_stream_end=on_stream_end,
                         pending_queue=pending,
+                        on_turn_saved=_on_turn_saved,
                     )
                     completed_channel = msg.channel
                     completed_chat_id = msg.chat_id
@@ -1037,11 +1048,8 @@ class AgentLoop:
                             metadata=msg.metadata,
                         )
                     self._cron_turns.complete(msg, response=response)
+                    cron_completed = True
                 except asyncio.CancelledError:
-                    self._cron_turns.complete(
-                        msg,
-                        error=asyncio.CancelledError(),
-                    )
                     logger.info("Task cancelled for session {}", session_key)
                     # Preserve partial context from the interrupted turn so
                     # the user does not lose tool results and assistant
@@ -1081,44 +1089,56 @@ class AgentLoop:
                             metadata=msg.metadata,
                         )
                     self._cron_turns.complete(msg, error=exc)
+                    cron_completed = True
                 finally:
-                    # Drain any messages still in the pending queue and re-publish
-                    # them to the bus so they are processed as fresh inbound messages
-                    # rather than silently lost.  Only remove our own queue; a
-                    # later task waiting on the lock must not be able to steal
-                    # cleanup ownership.
-                    queue = None
+                    # Remove only our queue and finalize runtime while owning the
+                    # lock. An old turn must never clear a newer turn's runtime.
                     if self._pending_queues.get(session_key) is pending:
-                        queue = self._pending_queues.pop(session_key, None)
-                    else:
-                        queue = pending
-                    if queue is not None:
-                        leftover = 0
-                        while True:
-                            try:
-                                item = queue.get_nowait()
-                            except asyncio.QueueEmpty:
-                                break
-                            await self.bus.publish_inbound(item)
-                            leftover += 1
-                        if leftover:
-                            logger.info(
-                                "Re-published {} leftover message(s) to bus for session {}",
-                                leftover, session_key,
-                            )
-                    if not turn_continuation.internal_continuation_pending(msg.metadata):
+                        self._pending_queues.pop(session_key, None)
+                    continuing = (
+                        saved_ctx is not None
+                        and turn_continuation.internal_continuation_pending(msg.metadata)
+                    )
+                    if not continuing:
+                        self._runtime_events().clear_turn(session_key)
                         await self._runtime_events().run_status_changed(
                             msg, session_key, "idle"
                         )
-                        self._runtime_events().clear_turn(session_key)
-                    await self._cron_turns.publish_next_deferred(session_key)
+        except BaseException as exc:
+            # Cancellation/error while acquiring lock or gate never enters the
+            # processing handler, but must still terminate a cron submit waiter.
+            if not cron_completed:
+                self._cron_turns.complete(msg, error=exc)
+            raise
         finally:
-            if pending is None:
-                await self._runtime_events().run_status_changed(
-                    msg, session_key, "idle"
-                )
-                self._runtime_events().clear_turn(session_key)
-                await self._cron_turns.publish_next_deferred(session_key)
+            # Queued tasks that never entered processing do not own turn runtime.
+            # The lock/gate and active queue are released before awaiting a
+            # bounded bus. Preserve every leftover user message, in queue order.
+            if pending is not None:
+                leftover = 0
+                while True:
+                    try:
+                        item = pending.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if (
+                        saved_ctx is None
+                        and turn_continuation.internal_continuation_pending(msg.metadata)
+                        and turn_continuation.internal_continuation_inbound(item.metadata)
+                    ):
+                        # A failed save must not launch its queued continuation.
+                        continue
+                    await self.bus.publish_inbound(item)
+                    leftover += 1
+                if leftover:
+                    logger.info(
+                        "Re-published {} leftover message(s) to bus for session {}",
+                        leftover, session_key,
+                    )
+            if saved_ctx is not None and saved_ctx.deferred_continuation is not None:
+                await self.bus.publish_inbound(saved_ctx.deferred_continuation)
+                saved_ctx.deferred_continuation = None
+            await self._cron_turns.publish_next_deferred(session_key)
 
     async def close_mcp(self) -> None:
         """Drain pending background archives, then close MCP connections."""
@@ -1252,6 +1272,7 @@ class AgentLoop:
         pending_queue: asyncio.Queue | None = None,
         ephemeral: bool = False,
         tools: ToolRegistry | None = None,
+        on_turn_saved: Callable[[TurnContext], None] | None = None,
     ) -> OutboundMessage | None:
         """Process a single inbound message and return the response."""
         self._refresh_provider_snapshot()
@@ -1284,6 +1305,7 @@ class AgentLoop:
             pending_queue=pending_queue,
             ephemeral=ephemeral,
             tools=tools,
+            on_turn_saved=on_turn_saved,
         )
 
         while ctx.state is not TurnState.DONE:
@@ -1555,7 +1577,16 @@ class AgentLoop:
             )
         self._clear_pending_user_turn(ctx.session)
         self._clear_runtime_checkpoint(ctx.session)
-        self.sessions.save(ctx.session)
+        if turn_continuation.internal_continuation_pending(ctx.msg.metadata):
+            self.sessions.save(ctx.session, fsync=True)
+        else:
+            self.sessions.save(ctx.session)
+        if ctx.on_turn_saved is not None:
+            # Dispatch owns publication after releasing its lock and gate.
+            ctx.on_turn_saved(ctx)
+        elif ctx.deferred_continuation is not None:
+            await self.bus.publish_inbound(ctx.deferred_continuation)
+            ctx.deferred_continuation = None
         return "ok"
 
     async def _state_respond(self, ctx: TurnContext) -> str:
@@ -1712,7 +1743,7 @@ class AgentLoop:
 
     def _set_runtime_checkpoint(self, session: Session, payload: dict[str, Any]) -> None:
         """Persist the latest in-flight turn state into session metadata."""
-        session.metadata[self._RUNTIME_CHECKPOINT_KEY] = payload
+        session.metadata[self._RUNTIME_CHECKPOINT_KEY] = deepcopy(payload)
         self.sessions.save(session)
 
     def _mark_pending_user_turn(self, session: Session) -> None:
@@ -1745,24 +1776,36 @@ class AgentLoop:
         if not isinstance(checkpoint, dict):
             return False
 
-        assistant_message = checkpoint.get("assistant_message")
-        completed_tool_results = checkpoint.get("completed_tool_results") or []
+        turn_messages = checkpoint.get("turn_messages")
         pending_tool_calls = checkpoint.get("pending_tool_calls") or []
 
-        restored_messages: list[dict[str, Any]] = []
-        if isinstance(assistant_message, dict):
-            restored = dict(assistant_message)
-            restored.setdefault("timestamp", datetime.now().isoformat())
-            restored_messages.append(restored)
-        for message in completed_tool_results:
-            if isinstance(message, dict):
-                restored = dict(message)
-                restored.setdefault("timestamp", datetime.now().isoformat())
-                restored_messages.append(restored)
+        if isinstance(turn_messages, list) and all(
+            isinstance(message, dict) for message in turn_messages
+        ):
+            restored_messages = deepcopy(turn_messages)
+        else:
+            # Compatibility with checkpoints written before full-run deltas.
+            assistant_message = checkpoint.get("assistant_message")
+            restored_messages = []
+            if isinstance(assistant_message, dict):
+                restored_messages.append(deepcopy(assistant_message))
+            for message in checkpoint.get("completed_tool_results") or []:
+                if isinstance(message, dict):
+                    restored_messages.append(deepcopy(message))
+        for message in restored_messages:
+            message.setdefault("timestamp", datetime.now().isoformat())
+        completed_ids = {
+            message.get("tool_call_id")
+            for message in restored_messages
+            if message.get("role") == "tool"
+        }
         for tool_call in pending_tool_calls:
             if not isinstance(tool_call, dict):
                 continue
             tool_id = tool_call.get("id")
+            if not tool_id or tool_id in completed_ids:
+                continue
+            completed_ids.add(tool_id)
             name = ((tool_call.get("function") or {}).get("name")) or "tool"
             restored_messages.append(
                 {

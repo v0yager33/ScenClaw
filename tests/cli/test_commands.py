@@ -586,7 +586,9 @@ def test_make_provider_uses_github_copilot_backend():
     with patch("nanobot.providers.openai_compat_provider.AsyncOpenAI"):
         provider = make_provider(config)
 
-    assert provider.__class__.__name__ == "GitHubCopilotProvider"
+    backend = getattr(provider, "inner", provider)
+    assert backend.__class__.__name__ == "GitHubCopilotProvider"
+    assert provider.get_default_model() == "github-copilot/gpt-4.1"
 
 
 def test_github_copilot_provider_strips_prefixed_model_name():

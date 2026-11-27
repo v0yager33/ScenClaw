@@ -206,6 +206,23 @@ def test_verify_rejects_incomplete_or_invalid_review(reply):
     assert result["termination_reason"] == "format_error" and not result["success"]
 
 
+@pytest.mark.parametrize("bad_actions", [None, False, 0, "", {}, "fix", [{}, {}, {}, {}]])
+def test_verify_requires_an_explicit_bounded_actions_list(bad_actions):
+    invalid = review()
+    invalid["actions"] = bad_actions
+    run, _, _ = engine("verify", [checklist(), invalid, invalid], tools=FakeTools("GOOD"))
+    result = run.run("不接受伪装为空列表的响应", CONTEXT)
+    assert not result["success"] and result["termination_reason"] == "format_error"
+
+
+def test_verify_requires_actions_field_even_when_no_fixes_are_needed():
+    invalid = review()
+    invalid.pop("actions")
+    run, _, _ = engine("verify", [checklist(), invalid, invalid], tools=FakeTools("GOOD"))
+    result = run.run("审查响应须遵循明确协议", CONTEXT)
+    assert not result["success"] and result["termination_reason"] == "format_error"
+
+
 def test_breadth_isolated_candidates_choose_best_and_commit_only_best_memory():
     run, llm, tools = engine("breadth", [{"candidates": [candidate("A"), candidate("B", "A")]}])
     result = run.run("探索不同修复顺序", CONTEXT)

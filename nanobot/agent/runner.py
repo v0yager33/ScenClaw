@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from loguru import logger
 
@@ -55,6 +54,7 @@ from nanobot.utils.runtime import (
     is_blank_text,
     repeated_external_lookup_error,
     repeated_workspace_violation_error,
+    resolve_llm_timeout_s,
 )
 
 _DEFAULT_ERROR_MESSAGE = "Sorry, I encountered an error calling the AI model."
@@ -162,11 +162,14 @@ class AgentRunner:
         cls,
         messages: list[dict[str, Any]],
         injections: list[dict[str, Any]],
+        *,
+        turn_start: int | None = None,
     ) -> None:
-        """Append injected user messages while preserving role alternation."""
+        """Merge adjacent injections without rewriting the initial history."""
         for injection in injections:
             if (
                 messages
+                and (turn_start is None or len(messages) > turn_start)
                 and injection.get("role") == "user"
                 and messages[-1].get("role") == "user"
             ):
@@ -189,12 +192,13 @@ class AgentRunner:
         phase: str = "after error",
         iteration: int | None = None,
         allow_goal_continue: bool = False,
+        turn_start: int | None = None,
     ) -> tuple[bool, int]:
         """Drain pending injections. Returns (should_continue, updated_cycles).
 
         If injections are found and we haven't exceeded _MAX_INJECTION_CYCLES,
-        append them to *messages* (and emit a checkpoint if *assistant_message*
-        and *iteration* are both provided) and return (True, cycles+1) so the
+        append them to *messages* (and emit a checkpoint if *iteration* is provided)
+        and return (True, cycles+1) so the
         caller continues the iteration loop.  Otherwise return (False, cycles).
         """
         injections: list[dict[str, Any]] = []
@@ -212,19 +216,21 @@ class AgentRunner:
             injection_cycles += 1
         if assistant_message is not None:
             messages.append(assistant_message)
-            if iteration is not None:
-                await self._emit_checkpoint(
-                    spec,
-                    {
-                        "phase": "final_response",
-                        "iteration": iteration,
-                        "model": spec.model,
-                        "assistant_message": assistant_message,
-                        "completed_tool_results": [],
-                        "pending_tool_calls": [],
-                    },
-                )
-        self._append_injected_messages(messages, injections)
+        self._append_injected_messages(messages, injections, turn_start=turn_start)
+        if iteration is not None:
+            await self._emit_checkpoint(
+                spec,
+                {
+                    "phase": "final_response" if assistant_message is not None else "injected",
+                    "iteration": iteration,
+                    "model": spec.model,
+                    "assistant_message": assistant_message,
+                    "completed_tool_results": [],
+                    "pending_tool_calls": [],
+                },
+                messages=messages,
+                turn_start=turn_start,
+            )
         if real_injection:
             logger.info(
                 "Injected {} follow-up message(s) {} ({}/{})",
@@ -343,11 +349,34 @@ class AgentRunner:
         external_lookup_counts: dict[str, int] = {}
         # Per-turn throttle for repeated attempts against the same outside target.
         workspace_violation_counts: dict[str, int] = {}
+        normalized_tool_call_ids: set[str] = set()
         empty_content_retries = 0
         length_recovery_count = 0
         had_injections = False
         injection_cycles = 0
+        turn_start = len(spec.initial_messages)
         compactor = self._make_compactor(spec)
+
+        async def checkpoint(
+            phase: str,
+            iteration: int,
+            assistant_message: dict[str, Any] | None = None,
+            completed_tool_results: list[dict[str, Any]] | None = None,
+            pending_tool_calls: list[dict[str, Any]] | None = None,
+        ) -> None:
+            await self._emit_checkpoint(
+                spec,
+                {
+                    "phase": phase,
+                    "iteration": iteration,
+                    "model": spec.model,
+                    "assistant_message": assistant_message,
+                    "completed_tool_results": completed_tool_results or [],
+                    "pending_tool_calls": pending_tool_calls or [],
+                },
+                messages=messages,
+                turn_start=turn_start,
+            )
 
         for iteration in range(spec.max_iterations):
             source = messages
@@ -365,7 +394,9 @@ class AgentRunner:
                 messages_for_model = self._drop_orphan_tool_results(source)
                 messages_for_model = self._backfill_missing_tool_results(messages_for_model)
                 messages_for_model = self._microcompact(messages_for_model)
-                messages_for_model = self._apply_tool_result_budget(spec, messages_for_model)
+                messages_for_model = self._apply_tool_result_budget(
+                    spec, messages_for_model, normalized_call_ids=normalized_tool_call_ids,
+                )
                 messages_for_model = self._snip_history(spec, messages_for_model)
                 # Snipping may have created new orphans; clean them up.
                 messages_for_model = self._drop_orphan_tool_results(messages_for_model)
@@ -417,25 +448,58 @@ class AgentRunner:
                     thinking_blocks=response.thinking_blocks,
                 )
                 messages.append(assistant_message)
-                await self._emit_checkpoint(
-                    spec,
-                    {
-                        "phase": "awaiting_tools",
-                        "iteration": iteration,
-                        "model": spec.model,
-                        "assistant_message": assistant_message,
-                        "completed_tool_results": [],
-                        "pending_tool_calls": [tc.to_openai_tool_call() for tc in response.tool_calls],
-                    },
+                await checkpoint(
+                    "awaiting_tools", iteration, assistant_message,
+                    pending_tool_calls=[tc.to_openai_tool_call() for tc in response.tool_calls],
                 )
 
                 await hook.before_execute_tools(context)
+                tool_start = len(messages)
+                tool_messages: dict[str, dict[str, Any]] = {}
+                completed_tool_results: list[dict[str, Any]] = []
+                completion_lock = asyncio.Lock()
+
+                async def on_tool_completed(
+                    tool_call: ToolCallRequest,
+                    result: Any,
+                    event: dict[str, str],
+                    fatal_error: BaseException | None,
+                ) -> None:
+                    # Record the real result before any cancellable persistence await.
+                    tool_message = {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "name": tool_call.name,
+                        "content": self._normalize_tool_result(
+                            spec, tool_call.id, tool_call.name, result,
+                        ),
+                    }
+                    emit("tool_visible", {"message": tool_message}, tool_call_id=tool_call.id)
+                    normalized_tool_call_ids.add(tool_call.id)
+                    tool_messages[tool_call.id] = tool_message
+                    completed_tool_results[:] = [
+                        tool_messages[tc.id] for tc in response.tool_calls
+                        if tc.id in tool_messages
+                    ]
+                    # Preserve source-call order even when completion order differs.
+                    messages[tool_start:] = completed_tool_results
+                    async with completion_lock:
+                        # Serialize writes and snapshot the latest state, not a stale batch.
+                        pending = [
+                            tc.to_openai_tool_call() for tc in response.tool_calls
+                            if tc.id not in tool_messages
+                        ]
+                        await checkpoint(
+                            "awaiting_tools" if pending else "tools_completed",
+                            iteration, assistant_message, completed_tool_results, pending,
+                        )
 
                 results, new_events, fatal_error = await self._execute_tools(
                     spec,
                     response.tool_calls,
                     external_lookup_counts,
                     workspace_violation_counts,
+                    on_tool_completed=on_tool_completed,
                 )
                 tool_events.extend(new_events)
                 tools_used.extend(
@@ -445,56 +509,30 @@ class AgentRunner:
                 )
                 context.tool_results = list(results)
                 context.tool_events = list(new_events)
-                completed_tool_results: list[dict[str, Any]] = []
-                for tool_call, result in zip(response.tool_calls, results):
-                    tool_message = {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "name": tool_call.name,
-                        "content": self._normalize_tool_result(
-                            spec,
-                            tool_call.id,
-                            tool_call.name,
-                            result,
-                        ),
-                    }
-                    emit("tool_visible", {"message": tool_message}, tool_call_id=tool_call.id)
-                    messages.append(tool_message)
-                    completed_tool_results.append(tool_message)
                 if fatal_error is not None:
                     error = f"Error: {type(fatal_error).__name__}: {fatal_error}"
                     final_content = error
                     stop_reason = "tool_error"
                     self._append_final_message(messages, final_content)
+                    await checkpoint("final_response", iteration, messages[-1])
                     context.final_content = final_content
                     context.error = error
                     context.stop_reason = stop_reason
                     await hook.after_iteration(context)
                     should_continue, injection_cycles = await self._try_drain_injections(
                         spec, messages, None, injection_cycles,
-                        phase="after tool error",
+                        phase="after tool error", iteration=iteration, turn_start=turn_start,
                     )
                     if should_continue:
                         had_injections = True
                         continue
                     break
-                await self._emit_checkpoint(
-                    spec,
-                    {
-                        "phase": "tools_completed",
-                        "iteration": iteration,
-                        "model": spec.model,
-                        "assistant_message": assistant_message,
-                        "completed_tool_results": completed_tool_results,
-                        "pending_tool_calls": [],
-                    },
-                )
                 empty_content_retries = 0
                 length_recovery_count = 0
                 # Checkpoint 1: drain injections after tools, before next LLM call
                 _drained, injection_cycles = await self._try_drain_injections(
                     spec, messages, None, injection_cycles,
-                    phase="after tool execution",
+                    phase="after tool execution", iteration=iteration, turn_start=turn_start,
                 )
                 if _drained:
                     had_injections = True
@@ -559,6 +597,7 @@ class AgentRunner:
                         thinking_blocks=response.thinking_blocks,
                     ))
                     messages.append(build_length_recovery_message())
+                    await checkpoint("length_recovery", iteration, messages[-2])
                     await hook.after_iteration(context)
                     continue
 
@@ -573,12 +612,15 @@ class AgentRunner:
             # Check for mid-turn injections BEFORE signaling stream end.
             # If injections are found we keep the stream alive (resuming=True)
             # so streaming channels don't prematurely finalize the card.
-            should_continue, injection_cycles = await self._try_drain_injections(
-                spec, messages, assistant_message, injection_cycles,
-                phase="after final response",
-                iteration=iteration,
-                allow_goal_continue=True,
-            )
+            should_continue = False
+            if assistant_message is not None:
+                should_continue, injection_cycles = await self._try_drain_injections(
+                    spec, messages, assistant_message, injection_cycles,
+                    phase="after final response",
+                    iteration=iteration,
+                    allow_goal_continue=True,
+                    turn_start=turn_start,
+                )
             if should_continue:
                 had_injections = True
 
@@ -597,13 +639,14 @@ class AgentRunner:
                 stop_reason = "error"
                 error = final_content
                 self._append_model_error_placeholder(messages)
+                await checkpoint("final_response", iteration, messages[-1])
                 context.final_content = final_content
                 context.error = error
                 context.stop_reason = stop_reason
                 await hook.after_iteration(context)
                 should_continue, injection_cycles = await self._try_drain_injections(
                     spec, messages, None, injection_cycles,
-                    phase="after LLM error",
+                    phase="after LLM error", iteration=iteration, turn_start=turn_start,
                 )
                 if should_continue:
                     had_injections = True
@@ -614,13 +657,14 @@ class AgentRunner:
                 stop_reason = "empty_final_response"
                 error = final_content
                 self._append_final_message(messages, final_content)
+                await checkpoint("final_response", iteration, messages[-1])
                 context.final_content = final_content
                 context.error = error
                 context.stop_reason = stop_reason
                 await hook.after_iteration(context)
                 should_continue, injection_cycles = await self._try_drain_injections(
                     spec, messages, None, injection_cycles,
-                    phase="after empty response",
+                    phase="after empty response", iteration=iteration, turn_start=turn_start,
                 )
                 if should_continue:
                     had_injections = True
@@ -632,19 +676,12 @@ class AgentRunner:
                 reasoning_content=response.reasoning_content,
                 thinking_blocks=response.thinking_blocks,
             ))
-            await self._emit_checkpoint(
-                spec,
-                {
-                    "phase": "final_response",
-                    "iteration": iteration,
-                    "model": spec.model,
-                    "assistant_message": messages[-1],
-                    "completed_tool_results": [],
-                    "pending_tool_calls": [],
-                },
-            )
+            error = None
+            stop_reason = "completed"
+            await checkpoint("final_response", iteration, messages[-1])
             final_content = clean
             context.final_content = final_content
+            context.error = None
             context.stop_reason = stop_reason
             await hook.after_iteration(context)
             break
@@ -658,6 +695,7 @@ class AgentRunner:
             drained_after_max_iterations, injection_cycles = await self._try_drain_injections(
                 spec, messages, None, injection_cycles,
                 phase="after max_iterations",
+                iteration=spec.max_iterations, turn_start=turn_start,
             )
             if drained_after_max_iterations:
                 had_injections = True
@@ -673,6 +711,7 @@ class AgentRunner:
             if final_content is None:
                 final_content = self._max_iterations_fallback(spec)
             self._append_final_message(messages, final_content)
+            await checkpoint("final_response", spec.max_iterations, messages[-1])
 
         return AgentRunResult(
             final_content=final_content,
@@ -714,18 +753,7 @@ class AgentRunner:
         hook: AgentHook,
         context: AgentHookContext,
     ):
-        timeout_s: float | None = spec.llm_timeout_s
-        if timeout_s is None:
-            # Default to a finite timeout to avoid per-session lock starvation when an LLM
-            # request hangs indefinitely (e.g. gateway/network stall).
-            # Set NANOBOT_LLM_TIMEOUT_S=0 to disable.
-            raw = os.environ.get("NANOBOT_LLM_TIMEOUT_S", "300").strip()
-            try:
-                timeout_s = float(raw)
-            except (TypeError, ValueError):
-                timeout_s = 300.0
-        if timeout_s is not None and timeout_s <= 0:
-            timeout_s = None
+        timeout_s = resolve_llm_timeout_s(spec.llm_timeout_s)
 
         kwargs = self._build_request_kwargs(
             spec,
@@ -914,7 +942,20 @@ class AgentRunner:
         messages: list[dict[str, Any]],
     ) -> LLMResponse:
         kwargs = self._build_request_kwargs(spec, messages, tools=None)
-        return await self.provider.chat_with_retry(**kwargs)
+        timeout_s = resolve_llm_timeout_s(spec.llm_timeout_s)
+        request = self.provider.chat_with_retry(**kwargs)
+        try:
+            return (
+                await request if timeout_s is None
+                else await asyncio.wait_for(request, timeout=timeout_s)
+            )
+        except asyncio.TimeoutError:
+            detail = f"timed out after {timeout_s:g}s" if timeout_s is not None else "request stalled"
+            return LLMResponse(
+                content=f"Error calling LLM: {detail}",
+                finish_reason="error",
+                error_kind="timeout",
+            )
 
     @staticmethod
     def _budget_exhausted_finalization_messages(
@@ -1016,26 +1057,39 @@ class AgentRunner:
         tool_calls: list[ToolCallRequest],
         external_lookup_counts: dict[str, int],
         workspace_violation_counts: dict[str, int],
+        *,
+        on_tool_completed: Callable[
+            [ToolCallRequest, Any, dict[str, str], BaseException | None], Awaitable[None]
+        ] | None = None,
     ) -> tuple[list[Any], list[dict[str, str]], BaseException | None]:
+        """Execute batches in source order, reporting each completed call before returning."""
+        async def execute(tool_call: ToolCallRequest):
+            result = await self._run_tool(
+                spec, tool_call, external_lookup_counts, workspace_violation_counts,
+            )
+            if on_tool_completed is not None:
+                await on_tool_completed(tool_call, *result)
+            return result
+
         batches = self._partition_tool_batches(spec, tool_calls)
         tool_results: list[tuple[Any, dict[str, str], BaseException | None]] = []
         for batch in batches:
             if spec.concurrent_tools and len(batch) > 1:
-                batch_results = await asyncio.gather(*(
-                    self._run_tool(
-                        spec, tool_call, external_lookup_counts, workspace_violation_counts,
-                    )
-                    for tool_call in batch
-                ))
-                tool_results.extend(batch_results)
+                tasks: list[asyncio.Task] = []
+                try:
+                    for tool_call in batch:
+                        tasks.append(asyncio.create_task(execute(tool_call)))
+                    tool_results.extend(await asyncio.gather(*tasks))
+                except BaseException:
+                    # gather does not cancel siblings when a child cancels itself.
+                    # Reap every child before propagating the original exception.
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
             else:
-                batch_results = []
                 for tool_call in batch:
-                    result = await self._run_tool(
-                        spec, tool_call, external_lookup_counts, workspace_violation_counts,
-                    )
-                    tool_results.append(result)
-                    batch_results.append(result)
+                    tool_results.append(await execute(tool_call))
 
         results: list[Any] = []
         events: list[dict[str, str]] = []
@@ -1297,10 +1351,20 @@ class AgentRunner:
         self,
         spec: AgentRunSpec,
         payload: dict[str, Any],
+        *,
+        messages: list[dict[str, Any]] | None = None,
+        turn_start: int | None = None,
     ) -> None:
         callback = spec.checkpoint_callback
         if callback is not None:
-            await callback(payload)
+            snapshot = dict(payload)
+            if messages is not None and turn_start is not None:
+                snapshot["turn_messages"] = [
+                    message for message in messages[turn_start:]
+                    if message.get("role") != "system"
+                ]
+            # Isolate both the run and older checkpoints from callback mutations.
+            await callback(deepcopy(snapshot))
 
     @staticmethod
     def _append_final_message(messages: list[dict[str, Any]], content: str | None) -> None:
@@ -1450,10 +1514,15 @@ class AgentRunner:
         self,
         spec: AgentRunSpec,
         messages: list[dict[str, Any]],
+        *,
+        normalized_call_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         updated = messages
         for idx, message in enumerate(messages):
             if message.get("role") != "tool":
+                continue
+            if normalized_call_ids and message.get("tool_call_id") in normalized_call_ids:
+                # New results were already bounded/offloaded before checkpointing.
                 continue
             normalized = self._normalize_tool_result(
                 spec,
@@ -1503,6 +1572,7 @@ class AgentRunner:
             workspace=spec.workspace,
             session_key=spec.session_key,
             retry_mode=spec.provider_retry_mode,
+            llm_timeout_s=spec.llm_timeout_s,
         )
 
     def _snip_history(

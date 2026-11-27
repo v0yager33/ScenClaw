@@ -90,6 +90,32 @@ class TestSetProvider:
         assert sm.model == "new-model"
         assert sm.runner.provider is new_provider
 
+    @pytest.mark.asyncio
+    async def test_inflight_run_keeps_provider_and_model_snapshot(self, tmp_path):
+        sm = _manager(tmp_path)
+        old_runner, old_provider, old_model = sm.runner, sm.provider, sm.model
+        entered, release = asyncio.Event(), asyncio.Event()
+        seen = []
+
+        async def run(spec):
+            entered.set()
+            await release.wait()
+            seen.append((old_runner.provider, spec.model))
+            return AgentRunResult(final_content="done", messages=[], stop_reason="completed")
+
+        old_runner.run = run
+        with patch.object(sm, "_announce_result", new_callable=AsyncMock):
+            await sm.spawn("task")
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            new_provider = MagicMock(spec=LLMProvider)
+            sm.set_provider(new_provider, "new-model")
+            release.set()
+            await _drain_subagent_tasks(sm)
+
+        assert seen == [(old_provider, old_model)]
+        assert sm.runner is not old_runner
+        assert sm.runner.provider is new_provider
+
 
 # ---------------------------------------------------------------------------
 # spawn
@@ -218,6 +244,49 @@ class TestSpawn:
 
 
 class TestRunSubagent:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop_reason", [
+        "empty_final_response", "max_iterations", "cancelled", "error", "tool_error",
+    ])
+    async def test_incomplete_runs_are_not_announced_as_success(self, tmp_path, stop_reason):
+        sm = _manager(tmp_path)
+        sm.runner.run = AsyncMock(return_value=AgentRunResult(
+            final_content="Budget or response failure.", messages=[], stop_reason=stop_reason,
+            tool_events=[{"name": "read_file", "status": "ok", "detail": "read completed"}],
+        ))
+        status = SubagentStatus(
+            task_id="t1", label="label", task_description="task", started_at=time.monotonic(),
+        )
+        with patch.object(sm, "_announce_result", new_callable=AsyncMock) as announce:
+            await sm._run_subagent(
+                "t1", "task", "label", {"channel": "cli", "chat_id": "direct"}, status,
+            )
+
+        assert announce.call_args.args[-2] == "error"
+        assert "read completed" in announce.call_args.args[3]
+        assert "Budget or response failure." in announce.call_args.args[3]
+        assert status.phase == "error"
+        assert status.stop_reason == stop_reason
+        assert status.error
+        spec = sm.runner.run.call_args.args[0]
+        assert "Task stopped" in spec.max_iterations_message
+
+    @pytest.mark.asyncio
+    async def test_blank_completed_result_is_not_success(self, tmp_path):
+        sm = _manager(tmp_path)
+        sm.runner.run = AsyncMock(return_value=AgentRunResult(
+            final_content="  ", messages=[], stop_reason="completed",
+        ))
+        status = SubagentStatus(
+            task_id="t1", label="label", task_description="task", started_at=time.monotonic(),
+        )
+        with patch.object(sm, "_announce_result", new_callable=AsyncMock) as announce:
+            await sm._run_subagent(
+                "t1", "task", "label", {"channel": "cli", "chat_id": "direct"}, status,
+            )
+        assert announce.call_args.args[-2] == "error"
+        assert status.phase == "error"
+
     @pytest.mark.asyncio
     async def test_successful_run(self, tmp_path):
         sm = _manager(tmp_path)

@@ -153,7 +153,8 @@ class SubagentManager:
     def set_provider(self, provider: LLMProvider, model: str) -> None:
         self.provider = provider
         self.model = model
-        self.runner.provider = provider
+        # In-flight runs retain their runner/provider/model snapshot.
+        self.runner = AgentRunner(provider)
 
     async def spawn(
         self,
@@ -256,7 +257,7 @@ class SubagentManager:
                     max_iterations=self.max_iterations,
                     max_tool_result_chars=self.max_tool_result_chars,
                     hook=_SubagentHook(task_id, status),
-                    max_iterations_message="Task completed but no final response was generated.",
+                    max_iterations_message="Task stopped at the iteration budget ({max_iterations}); completion was not verified.",
                     finalize_on_max_iterations=False,
                     error_message=None,
                     fail_on_tool_error=True,
@@ -271,26 +272,30 @@ class SubagentManager:
             finally:
                 if token is not None:
                     reset_workspace_scope(token)
-            status.phase = "done"
             status.stop_reason = result.stop_reason
+            status.tool_events = list(result.tool_events)
+            status.usage = dict(result.usage)
+            completed = result.stop_reason == "completed" and bool(
+                result.final_content and result.final_content.strip()
+            )
+            status.phase = "done" if completed else "error"
+            status.error = None if completed else (
+                result.error or f"Subagent stopped without verified completion ({result.stop_reason})."
+            )
 
-            if result.stop_reason == "tool_error":
-                status.tool_events = list(result.tool_events)
+            if completed:
+                logger.info("Subagent [{}] completed successfully", task_id)
                 await self._announce_result(
-                    task_id, label, task,
-                    self._format_partial_progress(result),
-                    origin, "error", origin_message_id,
-                )
-            elif result.stop_reason == "error":
-                await self._announce_result(
-                    task_id, label, task,
-                    result.error or "Error: subagent execution failed.",
-                    origin, "error", origin_message_id,
+                    task_id, label, task, result.final_content, origin, "ok", origin_message_id,
                 )
             else:
-                final_result = result.final_content or "Task completed but no final response was generated."
-                logger.info("Subagent [{}] completed successfully", task_id)
-                await self._announce_result(task_id, label, task, final_result, origin, "ok", origin_message_id)
+                progress = self._format_partial_progress(result)
+                reason = result.error or result.final_content or status.error
+                if reason and reason not in progress:
+                    progress = f"{progress}\n\n{reason}"
+                await self._announce_result(
+                    task_id, label, task, progress, origin, "error", origin_message_id,
+                )
 
         except Exception as e:
             status.phase = "error"
