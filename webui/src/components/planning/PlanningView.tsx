@@ -6,13 +6,26 @@ import { MarkdownText } from "@/components/MarkdownText";
 import { WorkspaceProjectPicker } from "@/components/thread/WorkspaceControls";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { getPlanningName, getPlanningTaskId, usePlanning } from "@/hooks/usePlanning";
-import type { PlanningHandoff, WorkspaceScopePayload, WorkspacesPayload } from "@/lib/types";
+import { getPlanningName, getPlanningTaskId, isPlanningTerminal, usePlanning } from "@/hooks/usePlanning";
+import type { PlanningHandoff, PlanningIndex, WorkspaceScopePayload, WorkspacesPayload } from "@/lib/types";
 
 const STATUS: Record<string, string> = {
   queued: "排队中", running: "生成中", completed: "已完成", failed: "失败",
   cancelled: "已取消", timed_out: "已超时", interrupted: "已中断，未自动重跑",
 };
+const DIAGNOSTICS: Record<string, string> = {
+  duplicate_unit_id: "实体 ID 重复", duplicate_phase_id: "阶段 ID 重复",
+  duplicate_effect_id: "效果 ID 重复", duplicate_decision_id: "决策 ID 重复",
+  unknown_effect_unit: "效果引用的实体不存在", unknown_decision_phase: "决策引用的阶段不存在",
+  duplicate_matrix_cell: "行动矩阵单元格重复", invalid_matrix_reference: "行动矩阵引用无效",
+  empty_action: "行动为空", ambiguous_alias: "别名不明确",
+};
+function formatLog(log: NonNullable<PlanningIndex["logs"]>[number]) {
+  const message = log.message?.trim();
+  const status = message && Object.hasOwn(STATUS, message) ? STATUS[message] : null;
+  const legacy = [log.stage?.trim(), log.type?.trim()].filter(Boolean).join(" · ");
+  return [log.at?.trim() || log.ts?.trim(), status || legacy].filter(Boolean).join(" · ") || "暂无日志详情";
+}
 
 export function PlanningView({ planId, scope, workspaces, onSelectPlan, onHandoff, onScopeChange,
   onToggleSidebar, onLeaveGuardChange, onBackWorkbench, onRegistered, afsimConfigured = false }: {
@@ -32,7 +45,10 @@ export function PlanningView({ planId, scope, workspaces, onSelectPlan, onHandof
   const [tab, setTab] = useState<"preview" | "edit" | "select">("preview");
   const [interrupted, setInterrupted] = useState<PlanningHandoff | null>(null);
   const [scenario, setScenario] = useState<PlanningHandoff | null>(null);
-  const document = p.detail?.document;
+  const invalidDocument = p.detail?.document?.validation.valid === false;
+  const document = invalidDocument ? null : p.detail?.document;
+  const failedDraft = p.detail?.plan.failed_draft;
+  const recoverable = Boolean(p.detail && !p.detail.document && p.detail.plan.revision === 0 && isPlanningTerminal(p.detail.plan));
   const canLeave = useCallback(() => !p.hasPending() && (!p.isDirty() || window.confirm("有未保存的修改，是否放弃草稿并离开？")), [p.hasPending, p.isDirty]);
   useEffect(() => {
     onLeaveGuardChange(canLeave);
@@ -148,7 +164,7 @@ export function PlanningView({ planId, scope, workspaces, onSelectPlan, onHandof
                   <h2 className="truncate text-base font-semibold">{getPlanningName(p.detail.plan)}</h2>
                   <p className="mt-1 break-all font-mono text-xs text-muted-foreground">任务 ID：{getPlanningTaskId(p.detail.plan)}</p>
                 </div>
-                <span className="shrink-0 rounded-full border border-border bg-muted/50 px-2.5 py-0.5 text-xs">{STATUS[p.detail.plan.status]}</span>
+                <span className="shrink-0 rounded-full border border-border bg-muted/50 px-2.5 py-0.5 text-xs">{invalidDocument || (!document && failedDraft && p.detail.plan.status === "completed") ? "未通过结构检查" : STATUS[p.detail.plan.status]}</span>
                 {["queued", "running"].includes(p.detail.plan.status) && <Button size="sm" variant="outline" disabled={!!p.busy || unavailable} onClick={() => void p.cancel()}>取消生成</Button>}
               </div>
               <section className="border-t border-border pt-3" aria-label="原始任务需求">
@@ -157,7 +173,25 @@ export function PlanningView({ planId, scope, workspaces, onSelectPlan, onHandof
               </section>
               {p.detail.plan.error && <p role="alert" className="text-sm text-destructive">{p.detail.plan.error.message}</p>}
               {!!p.detail.plan.logs?.length && <details open={!document}><summary className="cursor-pointer text-sm">阶段日志</summary>
-                <ul className="max-h-40 overflow-y-auto text-xs text-muted-foreground">{p.detail.plan.logs.map((log, i) => <li key={i}>{log.ts} · {log.stage} · {log.type}</li>)}</ul></details>}
+                <ul className="max-h-40 overflow-y-auto text-xs text-muted-foreground">{p.detail.plan.logs.map((log, i) => <li key={i}>{formatLog(log)}</li>)}</ul></details>}
+              {recoverable && <section className="space-y-2 border-t border-border pt-3" aria-label="规划恢复">
+                <p className="text-xs text-muted-foreground">重新生成会重新调用当前模型，保留任务名称、任务 ID 和原始需求；不会自动重试。</p>
+                <Button size="sm" variant="outline" disabled={unavailable || !!p.busy || p.dirty} onClick={() => void p.retry()}>重新生成规划</Button>
+                {p.dirty && <p className="text-sm text-amber-600">有未保存的修改，请先保存草稿或还原原稿，再重新生成。</p>}
+                {!failedDraft && <p className="text-sm text-muted-foreground">此前失败未保留模型原稿，可重新生成</p>}
+              </section>}
+              {!document && failedDraft && <section className="space-y-2 border-t border-border pt-3" aria-label="未通过结构检查的原稿">
+                <p className="text-sm text-amber-600">模型原稿未通过结构检查，尚未保存为正式规划，不可交接。检查仅针对结构，不等于仿真通过。</p>
+                <ul className="text-xs text-muted-foreground">{failedDraft.validation.errors.map((item, i) => <li key={i}>
+                  {Object.hasOwn(DIAGNOSTICS, item.code) ? DIAGNOSTICS[item.code] : "其他结构检查问题"}：{Number.isSafeInteger(item.count) && item.count >= 0 ? item.count : 0} 项
+                </li>)}</ul>
+                <details open><summary className="cursor-pointer text-sm">查看 / 编辑未通过结构检查的原稿</summary>
+                  <textarea aria-label="未通过结构检查的原稿 Markdown" spellCheck={false} disabled={!!p.busy}
+                    className="mt-2 min-h-64 w-full rounded-lg border bg-background p-3 font-mono text-sm" value={p.draft} onChange={(event) => p.setDraft(event.target.value)} />
+                </details>
+                {p.dirty && <span className="text-xs text-amber-600">未保存修改</span>}
+                <Button size="sm" variant="outline" disabled={!recoverable || unavailable || !!p.busy} onClick={() => void p.save()}>校验并保存草稿</Button>
+              </section>}
               {document && <>
                 <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2">
                   <label className="text-sm">方案版本 <select aria-label="规划版本" className="rounded-md border bg-background px-2 py-1" value={document.revision} disabled={!!p.busy}

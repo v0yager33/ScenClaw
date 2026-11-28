@@ -121,12 +121,23 @@ class PlanningGateway:
                 index = await asyncio.to_thread(self.store.create, root, request.get("mission"),
                                                 request.get("generation_request_id"),
                                                 name=request.get("name"), task_id=request.get("task_id"))
-                if not index["job_id"]:
+                if not index["job_id"] and not index["revision"]:
                     job = await self.client.request("POST", "/v1/plans", {
-                        "request_id": index["request_id"], "mission": index["mission"],
+                        "request_id": index.get("job_request_id", index["request_id"]), "mission": index["mission"],
                     })
                     return await asyncio.to_thread(self.store.update_job, root, index["plan_id"], job)
                 return await asyncio.to_thread(self.store.get, root, index["plan_id"])
+        if action == "retry":
+            async with self.mutations:
+                plan_id = identifier(request.get("plan_id"))
+                index = await asyncio.to_thread(self.store.begin_retry, root, plan_id,
+                                                request.get("generation_request_id"))
+                if not index["job_id"] and not index["revision"]:
+                    job = await self.client.request("POST", "/v1/plans", {
+                        "request_id": index["job_request_id"], "mission": index["mission"],
+                    })
+                    return await asyncio.to_thread(self.store.update_job, root, plan_id, job)
+                return await asyncio.to_thread(self.store.get, root, plan_id)
         if action == "save":
             async with self.mutations:
                 plan_id = identifier(request.get("plan_id"))

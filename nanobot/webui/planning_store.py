@@ -193,11 +193,66 @@ class PlanningStore:
             self._write(root, f".nanobot/plans/{plan_id}/plan.json", index)
             return index
 
+    def begin_retry(self, root: Path, plan_id: str, request_id: str) -> dict:
+        """Explicit, bounded retry of the same identity; never replay on reads/restart."""
+        with self.lock:
+            request_id = identifier(request_id)
+            index = self.get(root, plan_id)["plan"]
+            if index.get("job_request_id") == request_id:
+                return index
+            if (index["revision"] or index["status"] not in
+                    {"failed", "cancelled", "timed_out", "interrupted"}):
+                raise PlanningClientError("retry_conflict", "仅未生成有效版本的已结束任务可以重新生成", 409)
+            attempts = index.get("generation_attempts", [])
+            if len(attempts) >= 8:
+                raise PlanningClientError("retry_limit", "本任务重新生成次数已达上限", 409)
+            for other in self.list(root):
+                used = {other["request_id"], other.get("job_request_id")}
+                used.update(attempt.get("request_id") for attempt in other.get("generation_attempts", []))
+                if request_id in used:
+                    raise PlanningClientError("idempotency_conflict", "生成请求 ID 已用于其它尝试", 409)
+            attempts = [*attempts, {
+                "request_id": index.get("job_request_id", index["request_id"]),
+                "job_id": index["job_id"], "status": index["status"],
+                "created_at": index["updated_at"],
+                "draft_hash": (index.get("failed_draft") or {}).get("content_hash"),
+            }]
+            index.update(job_request_id=request_id, generation_attempts=attempts,
+                         job_id=None, status="interrupted", error=None, updated_at=timestamp())
+            self._write(root, f".nanobot/plans/{index['plan_id']}/plan.json", index)
+            return index
+
+    def _check_failed_draft(self, draft: dict) -> dict:
+        allowed = {"duplicate_unit_id", "duplicate_phase_id", "duplicate_effect_id",
+                   "duplicate_decision_id", "unknown_effect_unit", "unknown_decision_phase",
+                   "duplicate_matrix_cell", "invalid_matrix_reference", "empty_action", "empty_id",
+                   "ambiguous_alias", "unparseable_plan", "missing_matrix", "missing_actions",
+                   "invalid_references"}
+        if not isinstance(draft, dict) or not isinstance(draft.get("markdown"), str):
+            raise PlanningClientError("invalid_response", "失败草稿结构无效", 502)
+        markdown = draft["markdown"]
+        validation = draft.get("validation")
+        if (not markdown.strip() or len(markdown.encode("utf-8")) > self.max_payload_bytes
+                or digest(markdown) != draft.get("content_hash")
+                or not isinstance(validation, dict) or validation.get("valid") is not False
+                or validation.get("scope") != "structure_only"):
+            raise PlanningClientError("invalid_response", "失败草稿校验无效", 502)
+        errors = validation.get("errors")
+        if (not isinstance(errors, list) or not errors or len(errors) > 32
+                or any(not isinstance(error, dict) or error.get("code") not in allowed
+                       or not isinstance(error.get("count"), int) or isinstance(error["count"], bool)
+                       or not 0 < error["count"] <= 100000 for error in errors)):
+            raise PlanningClientError("invalid_response", "失败草稿诊断无效", 502)
+        return {"markdown": markdown, "content_hash": draft["content_hash"], "validation": {
+            "valid": False, "scope": "structure_only", "warnings": [],
+            "errors": [{"code": error["code"], "count": error["count"]} for error in errors],
+        }}
+
     def update_job(self, root: Path, plan_id: str, job: dict) -> dict:
         with self.lock:
             index = self.get(root, plan_id)["plan"]
             job_id = identifier(job["job_id"])
-            if (job.get("request_id") != index["request_id"]
+            if (job.get("request_id") != index.get("job_request_id", index["request_id"])
                     or job.get("input_hash") != index["input_hash"]
                     or job.get("mission") != index["mission"]
                     or (index["job_id"] and index["job_id"] != job_id)):
@@ -208,9 +263,14 @@ class PlanningStore:
             if index["job_id"] and (index["status"] not in {"queued", "running"}
                     or (index["status"] == "running" and job["status"] == "queued")):
                 return self.get(root, plan_id)
+            if job.get("failed_draft") is not None:
+                if job["status"] != "failed":
+                    raise PlanningClientError("invalid_response", "失败草稿状态无效", 502)
+                index["failed_draft"] = self._check_failed_draft(job["failed_draft"])
             index.update(job_id=job_id, status=job["status"],
                          logs=job.get("logs", [])[-100:], error=job.get("error"), updated_at=timestamp())
             if job["status"] == "completed" and not index["revision"]:
+                index.pop("failed_draft", None)
                 result = job["result"]
                 prepared = result["prepared"]
                 self._check_prepared(result["markdown"], prepared)
@@ -263,19 +323,32 @@ class PlanningStore:
 
     def save(self, root: Path, plan_id: str, base_revision: int, markdown: str, prepared: dict) -> dict:
         with self.lock:
-            base_revision = revision_number(base_revision)
             current = self.get(root, plan_id)
+            recovering = (type(base_revision) is int and base_revision == 0
+                          and current["plan"]["revision"] == 0
+                          and current["plan"]["status"] in {"failed", "cancelled", "timed_out", "interrupted"}
+                          and current["plan"].get("failed_draft") is not None)
+            if not recovering:
+                base_revision = revision_number(base_revision)
             if base_revision != current["plan"]["revision"]:
                 raise PlanningClientError("version_conflict", "规划已被更新，请保留草稿并重新加载版本", 409)
             self._check_prepared(markdown, prepared)
+            if recovering and prepared["validation"].get("valid") is not True:
+                raise PlanningClientError("invalid_response", "草稿未通过结构校验，不能生成有效版本", 502)
             revision = base_revision + 1
             document = {"plan_id": plan_id, "revision": revision, "mission": current["plan"]["mission"],
                         "job_id": current["plan"]["job_id"], "markdown": markdown,
                         "content_hash": prepared["content_hash"], "coa": prepared["coa"],
                         "tasks": prepared["tasks"], "validation": prepared["validation"],
                         "source_revision": 1, "base_revision": base_revision, "created_at": timestamp()}
+            if recovering:
+                document.pop("source_revision", None)
+                document["recovered_from_draft_hash"] = current["plan"]["failed_draft"]["content_hash"]
             self._write(root, f".nanobot/plans/{plan_id}/revisions/{revision}.json", document, immutable=True)
             index = current["plan"]
+            if recovering:
+                index.update(status="completed", error=None)
+                index.pop("failed_draft", None)
             index.update(revision=revision, updated_at=timestamp())
             self._write(root, f".nanobot/plans/{plan_id}/plan.json", index)
             return self.get(root, plan_id)

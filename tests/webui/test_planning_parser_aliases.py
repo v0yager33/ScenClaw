@@ -5,7 +5,6 @@ import asyncio
 from pathlib import Path
 
 import pytest
-
 from nanobot.config.schema import PlanningConfig
 from nanobot.webui.planning_client import PlanningClientError
 from nanobot.webui.planning_embedded import EmbeddedPlanningClient, planner_modules
@@ -207,19 +206,189 @@ async def test_unused_shared_label_is_not_renamed_or_expanded(service):
     assert len(prepared["tasks"]) == 4
 
 
-async def test_duplicate_model_ids_remain_for_existing_strict_rejection(service):
-    names = ("信息亭A (Kiosk-A)", "信息亭B (Kiosk-A)")
+@pytest.mark.parametrize("names", [
+    ("信息亭A (Kiosk-A)", "信息亭B (Kiosk-A)"),
+    ("信息亭A（Kiosk/A）", "信息亭B（Kiosk/A）"),
+    ("信息亭A (Kiosk-A)", "信息亭B (Kiosk/A)"),
+    ("**信息亭A (Kiosk-A)**", "`信息亭B (Kiosk-A)`"),
+    ("信息亭A (Kiosk-A) (显示屏)", "信息亭B (Kiosk-A) (显示屏)"),
+])
+async def test_duplicate_model_ids_use_row_ids_for_distinct_full_names(service, names):
+    markdown = plan(names=names)
+    prepared = await service.prepare(markdown)
+    coa = prepared["coa"]
+    assert prepared["markdown"] == prepared["snapshot_markdown"] == markdown
+    assert prepared["content_hash"] == prepared["snapshot_hash"] == digest(markdown)
+    assert [unit["unit_id"] for unit in coa["units"]] == ["Unit_1", "Unit_2"]
+    assert [unit["name"] for unit in coa["units"]] == list(names)
+    assert [unit["role"] for unit in coa["units"]] == ["展示", "展示"]
+    assert [effect["achieved_by"] for effect in coa["effects_chain"]] == [["Unit_1"], ["Unit_2"]]
+    assert len(coa["matrix"]) == len(prepared["tasks"]) == 4
+    assert [cell["unit_id"] for cell in coa["matrix"]] == ["Unit_1", "Unit_1", "Unit_2", "Unit_2"]
+    assert [cell["phase_id"] for cell in coa["matrix"]] == ["Phase_1", "Phase_2"] * 2
+    assert [cell["actions"] for cell in coa["matrix"]] == [
+        ["确认A就绪"], ["展示A信息"], ["确认B就绪"], ["展示B信息"],
+    ]
+    assert [task["text"] for task in prepared["tasks"]] == [
+        "确认A就绪", "展示A信息", "确认B就绪", "展示B信息",
+    ]
+    canonical = await service.prepare(plan(names=names, achieved_by=("Unit_1", "Unit_2")))
+    assert prepared["tasks"] == canonical["tasks"]
+    assert prepared["coa"]["phases"] == canonical["coa"]["phases"]
+    selected_id = "Phase_2:Unit_2:0"
+    selected = await service.prepare(markdown, [selected_id])
+    snapshot = await service.prepare(selected["snapshot_markdown"])
+    assert [task["id"] for task in snapshot["tasks"]] == [selected_id]
+    assert snapshot["coa"]["units"] == coa["units"]
+    assert snapshot["coa"]["phases"] == coa["phases"]
+
+
+@pytest.mark.parametrize("token,reference", [
+    ("PRIVATE-TYPE", "PRIVATE-TYPE"),
+    ("PRIVATE-TYPE", "PRIVATE_TYPE"),
+    ("PRIVATE/TYPE", "PRIVATE/TYPE"),
+    ("PRIVATE/TYPE", "PRIVATE_TYPE"),
+    ("PRIVATE-TYPE", "**PRIVATE_TYPE**"),
+    ("PRIVATE/TYPE", "`PRIVATE_TYPE`"),
+    ("Unit-1", "Unit_1"),
+])
+@pytest.mark.parametrize("suffix", ["", " (显示屏)"])
+async def test_duplicate_model_ids_reject_shared_type_aliases(service, token, reference, suffix):
+    names = (f"信息亭A ({token}){suffix}", f"信息亭B ({token}){suffix}")
+    markdown = plan(names=names, achieved_by=(reference, names[1]))
+    parser = planner_modules().COATableParser()
+    with pytest.raises(ValueError) as direct:
+        parser.parse(markdown)
+    assert str(direct.value) == "Ambiguous COA reference alias"
+    with pytest.raises(PlanningClientError) as error:
+        await service.prepare(markdown)
+    assert error.value.code == "unparseable_plan"
+    assert "PRIVATE" not in str(error.value)
+    parsed = parser.parse(plan(names=names))
+    expected_ids = ["Unit_2", "Unit_3"] if token == "Unit-1" else ["Unit_1", "Unit_2"]
+    assert [unit.unit_id for unit in parsed.units] == expected_ids
+    assert vars(parser) == {}
+
+
+@pytest.mark.parametrize("names", [
+    ("信息亭 (Kiosk-A)", "信息亭 (Kiosk-A)"),
+    ("信息亭 (Kiosk-A)", "**信息亭 (Kiosk-A)**"),
+])
+async def test_duplicate_full_names_keep_candidate_ids_for_strict_rejection(service, names):
     markdown = plan(names=names, achieved_by=("Kiosk_A", "Kiosk_A"))
     parsed = planner_modules().COATableParser().parse(markdown)
     assert [unit.unit_id for unit in parsed.units] == ["Kiosk_A", "Kiosk_A"]
     assert [unit.name for unit in parsed.units] == list(names)
+    assert len(parsed.matrix) == 4
+    with pytest.raises(PlanningClientError) as error:
+        await service.prepare(markdown)
+    assert error.value.code == "invalid_references"
+    assert "Kiosk" not in str(error.value)
+
+
+async def test_candidate_group_with_any_repeated_full_name_is_not_partially_renamed(service):
+    names = ("信息亭A (Kiosk-A)", "信息亭B (Kiosk-A)")
+    markdown = plan(names=names, achieved_by=("Kiosk_A", "Kiosk_A")).replace(
+        "\n## 三、效果链",
+        "\n| 信息亭A (Kiosk-A) | 1. 确认重复就绪 | 1. 展示重复信息 |\n\n## 三、效果链",
+    )
+    parsed = planner_modules().COATableParser().parse(markdown)
+    assert [unit.unit_id for unit in parsed.units] == ["Kiosk_A"] * 3
+    assert [cell.unit_id for cell in parsed.matrix] == ["Kiosk_A"] * 6
     with pytest.raises(PlanningClientError) as error:
         await service.prepare(markdown)
     assert error.value.code == "invalid_references"
 
 
+async def test_row_ids_reserve_all_existing_candidates_before_allocation(service):
+    names = ("信息亭A (Kiosk-A)", "信息亭B (Kiosk-A)")
+    markdown = plan(names=names).replace(
+        "\n## 三、效果链",
+        "\n| 占位信息亭C (Unit-1) | 1. 确认C就绪 | 1. 展示C信息 |"
+        "\n| 占位信息亭D (Unit-3) | 1. 确认D就绪 | 1. 展示D信息 |"
+        "\n| 占位信息亭E | 1. 确认E就绪 | 1. 展示E信息 |\n\n## 三、效果链",
+    )
+    prepared = await service.prepare(markdown)
+    ids = ["Unit_2", "Unit_4", "Unit_1", "Unit_3", "Unit_5"]
+    assert [unit["unit_id"] for unit in prepared["coa"]["units"]] == ids
+    assert [cell["unit_id"] for cell in prepared["coa"]["matrix"]] == [
+        unit_id for unit_id in ids for _ in range(2)
+    ]
+    assert [effect["achieved_by"] for effect in prepared["coa"]["effects_chain"]] == [
+        ["Unit_2"], ["Unit_4"],
+    ]
+    assert prepared["markdown"] == markdown
+    assert len(prepared["tasks"]) == 10
+    repeated = await service.prepare(markdown)
+    assert prepared["tasks"] == repeated["tasks"]
+    assert [unit["unit_id"] for unit in repeated["coa"]["units"]] == ids
+
+
+@pytest.mark.parametrize("wrapper", ["**{}**", "`{}`", "**`{}`**", "`**{}**`"])
+@pytest.mark.parametrize("references,decision", [
+    (NAMES, "阶段  9"),
+    (("kiosk_a", "(kiosk_b)"), "展示"),
+    (("Unit_1", "Unit_2"), "Phase_2"),
+])
+async def test_complete_markdown_wrappers_match_exact_references_and_table_keys(
+    service, wrapper, references, decision,
+):
+    headers = (HEADERS[0].replace("阶段1", "阶段7"), HEADERS[1].replace("阶段2", "阶段9"))
+    markdown = plan(
+        headers=tuple(wrapper.format(header) for header in headers),
+        achieved_by=tuple(wrapper.format(reference) for reference in references),
+        decision=wrapper.format(decision),
+    )
+    for keys in (
+        ("效果ID", "效果描述", "衡量指标", "达成单元"),
+        ("决策点ID", "所属阶段", "触发条件", "选项"),
+        ("风险类别", "风险描述", "缓解措施"),
+    ):
+        markdown = markdown.replace(
+            "| " + " | ".join(keys) + " |",
+            "| " + " | ".join(wrapper.format(key) for key in keys) + " |",
+        )
+    prepared = await service.prepare(markdown)
+    coa = prepared["coa"]
+    assert [effect["achieved_by"] for effect in coa["effects_chain"]] == [["Unit_1"], ["Unit_2"]]
+    assert coa["decision_points"][0]["phase_id"] == "Phase_2"
+    assert [phase["name"] for phase in coa["phases"]] == ["准备", "展示"]
+    assert [unit["name"] for unit in coa["units"]] == list(NAMES)
+    assert coa["critical_risks"][0]["description"] == "信息缺失"
+    assert len(coa["matrix"]) == len(prepared["tasks"]) == 4
+    assert prepared["markdown"] == prepared["snapshot_markdown"] == markdown
+
+
+@pytest.mark.parametrize("wrapper", ["**{}**", "`{}`"])
+async def test_decorated_canonical_ids_still_precede_colliding_aliases(service, wrapper):
+    prepared = await service.prepare(plan(
+        names=("Unit_2", NAMES[1]), headers=("阶段1: Phase_2", HEADERS[1]),
+        achieved_by=(wrapper.format("Unit_2"), "kiosk_b"),
+        decision=wrapper.format("Phase_2"),
+    ))
+    assert prepared["coa"]["effects_chain"][0]["achieved_by"] == ["Unit_2"]
+    assert prepared["coa"]["decision_points"][0]["phase_id"] == "Phase_2"
+
+
+@pytest.mark.parametrize("reference", [
+    "**kiosk_a", "kiosk_a**", "`kiosk_a", "kiosk_a`", "*kiosk_a*", "``kiosk_a``",
+    "**kiosk_a** **kiosk_b**", "`kiosk_a` `kiosk_b`", "KIOSK_A", "kiosk_ax",
+    "**UNKNOWN_UNIT**", "`UNKNOWN_UNIT`", "**kiosk_a UNKNOWN_UNIT**",
+])
+async def test_incomplete_partial_or_unknown_decorated_references_are_not_guessed(service, reference):
+    markdown = plan(achieved_by=(reference, "Unit_2"))
+    parsed = planner_modules().COATableParser().parse(markdown)
+    assert parsed.effects_chain[0].achieved_by == [reference]
+    with pytest.raises(PlanningClientError) as error:
+        await service.prepare(markdown)
+    assert error.value.code == "invalid_references"
+    assert reference not in str(error.value)
+
+
 @pytest.mark.parametrize("overrides,unknown,kind", [
     ({"achieved_by": ("UNKNOWN_UNIT", "Unit_2")}, "UNKNOWN_UNIT", "unit"),
+    ({"decision": "**UNKNOWN_PHASE**"}, "**UNKNOWN_PHASE**", "phase"),
+    ({"decision": "`阶段  99`"}, "`阶段  99`", "phase"),
     ({"decision": "UNKNOWN_PHASE"}, "UNKNOWN_PHASE", "phase"),
     ({"decision": "阶段  99"}, "阶段  99", "phase"),
     ({"headers": ("阶段2: 准备", "阶段9: 展示"), "decision": "阶段1"}, "阶段1", "phase"),
@@ -263,18 +432,25 @@ async def test_same_parser_has_no_alias_leakage_between_prepare_calls_or_threads
     def prepare_in_thread(markdown):
         return asyncio.run(service.prepare(markdown))
 
-    texts = [north, south, foreign_unit, foreign_phase] * 8
+    shared_names = ("信息亭A (Unit-1)", "信息亭B (Unit-1)")
+    distinct = plan(names=shared_names)
+    ambiguous = plan(names=shared_names, achieved_by=("Unit_1", shared_names[1]))
+    texts = [north, south, foreign_unit, foreign_phase, distinct, ambiguous] * 8
     results = await asyncio.gather(
         *(asyncio.to_thread(prepare_in_thread, text) for text in texts), return_exceptions=True,
     )
     for index, result in enumerate(results):
-        if index % 4 >= 2:
-            assert isinstance(result, PlanningClientError) and result.code == "invalid_references"
+        case = index % 6
+        if case in (2, 3, 5):
+            expected_code = "unparseable_plan" if case == 5 else "invalid_references"
+            assert isinstance(result, PlanningClientError) and result.code == expected_code
         else:
             assert result["coa"]["decision_points"][0]["phase_id"] == (
-                "Phase_2" if index % 4 == 0 else "Phase_1"
+                "Phase_1" if case == 1 else "Phase_2"
             )
-            assert result["coa"]["effects_chain"][0]["achieved_by"] == ["Unit_1"]
+            expected_ids = ["Unit_2", "Unit_3"] if case == 4 else ["Unit_1", "Unit_2"]
+            assert [unit["unit_id"] for unit in result["coa"]["units"]] == expected_ids
+            assert result["coa"]["effects_chain"][0]["achieved_by"] == [expected_ids[0]]
     assert vars(parser) == {}
 
 

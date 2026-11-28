@@ -803,7 +803,7 @@ export interface ScenarioGenerationOptions {
   runtime_validate: boolean;
 }
 
-export type PlanningAction = "status" | "list" | "get" | "create" | "save" | "cancel" | "handoff" | "session_scenario";
+export type PlanningAction = "status" | "list" | "get" | "create" | "retry" | "save" | "cancel" | "handoff" | "session_scenario";
 export interface PlanningErrorPayload { code: string; message: string; status?: number }
 export interface PlanningTask {
   id: string; phase_id: string; phase_name: string; unit_id: string;
@@ -812,8 +812,15 @@ export interface PlanningTask {
 export interface PlanningIndex {
   plan_id: string; name?: string; task_id?: string; mission: string; revision: number; job_id?: string | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | "timed_out" | "interrupted";
-  created_at: string; logs?: { type: string; stage: string; ts: string }[];
+  created_at: string; logs?: { type?: string; stage?: string; ts?: string; at?: string; message?: string }[];
   error?: PlanningErrorPayload | null;
+  failed_draft?: {
+    markdown: string; content_hash: string;
+    validation: {
+      valid: false; errors: { code: string; count: number }[]; warnings: [];
+      scope: "structure_only";
+    };
+  };
 }
 export interface PlanningDocument {
   plan_id: string; revision: number; markdown: string; content_hash: string;

@@ -57,6 +57,31 @@ function detail(revision = 1, text = markdown): PlanningDetail {
   };
 }
 
+const failedMarkdown = "# 未通过结构检查的原稿\n\n保留原始文本，不自动修复。";
+function failedDetail(status: PlanningDetail["plan"]["status"] = "failed", withDraft = true): PlanningDetail {
+  return {
+    plan: {
+      plan_id: planId, name: "软件恢复测试", task_id: "RECOVERY-01", mission: "  原始软件恢复需求\n请保留空白  ",
+      revision: 0, status, created_at: "offline",
+      error: { code: "invalid_references", message: "规划存在重复 ID 或悬空引用" },
+      ...(withDraft ? { failed_draft: {
+        markdown: failedMarkdown, content_hash: "failed-hash",
+        validation: { valid: false, errors: [{ code: "invalid_matrix_reference", count: 2 }], warnings: [], scope: "structure_only" },
+      } } : {}),
+    }, document: null,
+  };
+}
+function recoveredDetail(text: string): PlanningDetail {
+  return {
+    plan: { ...failedDetail().plan, revision: 1, status: "completed", failed_draft: undefined, error: null },
+    document: {
+      plan_id: planId, revision: 1, markdown: text, content_hash: "recovered-hash", coa: {},
+      validation: { valid: true, scope: "structure_only" },
+      tasks: [{ id: "P1:U1:0", phase_id: "P1", phase_name: "处理阶段", unit_id: "U1", unit_name: "检查项", action_index: 0, text: "记录结果" }],
+    },
+  };
+}
+
 function handoff(revision = 1): PlanningHandoff {
   return {
     plan_id: planId, revision, chat_id: "scenario-chat", handoff_id: "offline-handoff",
@@ -299,7 +324,311 @@ describe("规划页面与固定版本选择", () => {
   });
 });
 
+describe("失败规划的显式恢复", () => {
+  it.each(["failed", "cancelled", "timed_out", "interrupted"] as const)("旧 %s 规划无原稿时仅提供显式重新生成，不伪造文档", async (status) => {
+    const failed = failedDetail(status, false);
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failed) : respond(request));
+    renderPage();
+    const retry = await screen.findByRole("button", { name: "重新生成规划" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(screen.getByText("此前失败未保留模型原稿，可重新生成")).toBeInTheDocument();
+    expect(screen.getByText(/重新调用当前模型.*任务名称.*任务 ID.*原始需求/)).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "未通过结构检查的原稿 Markdown" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "校验并保存草稿" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "一键生成想定" })).not.toBeInTheDocument();
+    emitStatus("closed");
+    expect(retry).toBeDisabled();
+    emitStatus("open");
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(rpc.mock.calls.some(([request]) => ["create", "retry", "save", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it("失败原稿只显示有限中文诊断与计数，未知 code 不泄漏引用", async () => {
+    const failed = failedDetail();
+    const categories = [
+      ["duplicate_unit_id", "实体 ID 重复"], ["duplicate_phase_id", "阶段 ID 重复"],
+      ["duplicate_effect_id", "效果 ID 重复"], ["duplicate_decision_id", "决策 ID 重复"],
+      ["unknown_effect_unit", "效果引用的实体不存在"], ["unknown_decision_phase", "决策引用的阶段不存在"],
+      ["duplicate_matrix_cell", "行动矩阵单元格重复"], ["invalid_matrix_reference", "行动矩阵引用无效"],
+      ["empty_action", "行动为空"], ["ambiguous_alias", "别名不明确"],
+      ["sensitive://internal-reference", "其他结构检查问题"], ["constructor", "其他结构检查问题"],
+    ];
+    failed.plan.failed_draft!.validation.errors = categories.map(([code], i) => ({ code, count: i + 1 }));
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failed) : respond(request));
+    renderPage();
+    expect(await screen.findByRole("textbox", { name: "未通过结构检查的原稿 Markdown" })).toHaveValue(failedMarkdown);
+    for (const [, label] of categories) expect(screen.getAllByText(new RegExp(label)).length).toBeGreaterThan(0);
+    expect(screen.getByText("其他结构检查问题：11 项")).toBeInTheDocument();
+    expect(screen.getByText("其他结构检查问题：12 项")).toBeInTheDocument();
+    expect(screen.queryByText(/sensitive:\/\/internal-reference|constructor|duplicate_unit_id/)).not.toBeInTheDocument();
+    expect(screen.getByText(/尚未保存为正式规划，不可交接/)).toBeInTheDocument();
+    expect(screen.queryByText("已完成")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "规划版本" })).not.toBeInTheDocument();
+    expect(rpc.mock.calls.some(([request]) => ["create", "retry", "save", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it("base0 保存验证失败保留编辑，成功后才显示正式文档及交接且不带生成评分", async () => {
+    const edited = `${failedMarkdown}\n用户编辑的软件结构草稿`;
+    let rejectSave = true;
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail())
+      : request.action === "save" ? rejectSave
+        ? Promise.reject(new PlanningRpcError("invalid_references", "结构检查未通过"))
+        : Promise.resolve(recoveredDetail(request.markdown!)) : respond(request));
+    const { props } = renderPage();
+    const input = await screen.findByRole("textbox", { name: "未通过结构检查的原稿 Markdown" });
+    fireEvent.change(input, { target: { value: edited } });
+    expect(screen.getByRole("button", { name: "重新生成规划" })).toBeDisabled();
+    expect(screen.getByText(/请先保存草稿或还原原稿/)).toBeInTheDocument();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const guard = props.onLeaveGuardChange.mock.calls.at(-1)?.[0] as () => boolean;
+    expect(guard()).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "校验并保存草稿" }));
+    await screen.findByText(/结构检查未通过/);
+    expect(input).toHaveValue(edited);
+    expect(screen.queryByText("已完成")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "一键生成想定" })).not.toBeInTheDocument();
+    expect(rpc).toHaveBeenCalledWith(expect.objectContaining({ action: "save", plan_id: planId, base_revision: 0, markdown: edited }));
+    rejectSave = false;
+    fireEvent.click(screen.getByRole("button", { name: "校验并保存草稿" }));
+    expect(await screen.findByRole("button", { name: "一键生成想定" })).toBeEnabled();
+    expect(screen.getByRole("combobox", { name: "规划版本" })).toHaveValue("1");
+    expect(screen.getByText("已完成")).toBeInTheDocument();
+    expect(screen.getByText(/人工编辑版；来源评分不作为本版评分/)).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "未通过结构检查的原稿 Markdown" })).not.toBeInTheDocument();
+    expect(rpc.mock.calls.some(([request]) => ["create", "retry", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it("保存响应 valid:false 不能消耗用户草稿或成为已完成文档", async () => {
+    const edited = `${failedMarkdown}\n仍需校验的用户编辑`;
+    const invalid = recoveredDetail(edited);
+    invalid.document!.validation.valid = false;
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail())
+      : request.action === "save" ? Promise.resolve(invalid) : respond(request));
+    renderPage();
+    const input = await screen.findByRole("textbox", { name: "未通过结构检查的原稿 Markdown" });
+    fireEvent.change(input, { target: { value: edited } });
+    fireEvent.click(screen.getByRole("button", { name: "校验并保存草稿" }));
+    await screen.findByText(/草稿未通过结构检查，未保存/);
+    expect(input).toHaveValue(edited);
+    expect(screen.queryByText("已完成")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "一键生成想定" })).not.toBeInTheDocument();
+  });
+
+  it("读取到无效 document 时也不显示完成或交接", async () => {
+    const invalid = recoveredDetail(failedMarkdown);
+    invalid.document!.validation.valid = false;
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(invalid) : respond(request));
+    renderPage();
+    expect(await screen.findByText("未通过结构检查")).toBeInTheDocument();
+    expect(screen.queryByText("已完成")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "一键生成想定" })).not.toBeInTheDocument();
+  });
+
+  it("重试接受后保持原身份与需求，busy 与运行状态禁止并发点击", async () => {
+    const pending = deferred<PlanningDetail>();
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail())
+      : request.action === "retry" ? pending.promise : respond(request));
+    const { props } = renderPage();
+    const button = await screen.findByRole("button", { name: "重新生成规划" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
+    const retries = rpc.mock.calls.map(([request]) => request).filter((request) => request.action === "retry");
+    expect(retries).toHaveLength(1);
+    expect(retries[0]).toEqual({ action: "retry", plan_id: planId, generation_request_id: expect.any(String), workspace_scope: scope });
+    await act(async () => { pending.resolve(failedDetail("queued")); });
+    expect(screen.queryByRole("button", { name: "重新生成规划" })).not.toBeInTheDocument();
+    expect(screen.getByText("排队中")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "校验并保存草稿" })).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "软件恢复测试" })).toBeInTheDocument();
+    expect(screen.getByText("任务 ID：RECOVERY-01")).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "原始任务需求" })).getByText(failedDetail().plan.mission, { normalizer: (text) => text })).toBeInTheDocument();
+    expect(props.onSelectPlan).not.toHaveBeenCalled();
+    expect(rpc.mock.calls.some(([request]) => ["create", "save", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it("scope 服务不可用时失败原稿仍可看，恢复操作禁用", async () => {
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail())
+      : request.action === "status" ? Promise.resolve({ enabled: true, available: false, poll_interval_s: 2 }) : respond(request));
+    renderPage();
+    expect(await screen.findByRole("textbox", { name: "未通过结构检查的原稿 Markdown" })).toHaveValue(failedMarkdown);
+    expect(screen.getByRole("button", { name: "重新生成规划" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "校验并保存草稿" })).toBeDisabled();
+    expect(rpc.mock.calls.some(([request]) => ["create", "retry", "save", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it("兼容 embedded 与旧 HTTP 日志，过滤未知 message 并避免 undefined 和空点", async () => {
+    const failed = failedDetail();
+    failed.plan.logs = [
+      { at: "embedded-time", message: "failed" },
+      { ts: "http-time", stage: "prepare", type: "start" },
+      { at: "preferred-time", ts: "ignored-time", message: "queued", stage: "ignored-stage", type: "ignored-type" },
+      { at: "fallback-time", message: "sensitive://log-reference", stage: "validate", type: "error" },
+      { message: "constructor" }, {}, { ts: "time-only" }, { type: "type-only" },
+    ];
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failed) : respond(request));
+    renderPage();
+    const summary = await screen.findByText("阶段日志");
+    const items = within(summary.closest("details")!).getAllByRole("listitem").map((item) => item.textContent);
+    expect(items).toEqual(["embedded-time · 失败", "http-time · prepare · start", "preferred-time · 排队中",
+      "fallback-time · validate · error", "暂无日志详情", "暂无日志详情", "time-only", "type-only"]);
+    expect(summary.closest("details")).not.toHaveTextContent(/undefined|sensitive:\/\/|constructor|ignored/);
+    expect(items.every((item) => item && !/^\s*·|·\s*$/.test(item))).toBe(true);
+  });
+});
+
 describe("规划 hook 生命周期", () => {
+  it("apply 接收迟到失败原稿，刷新或重连不覆盖 dirty 编辑", async () => {
+    let current = failedDetail("failed", false);
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(current) : respond(request));
+    const { result } = renderHook(() => usePlanning(scope, planId));
+    await waitFor(() => expect(result.current.detail?.plan.status).toBe("failed"));
+    expect(result.current.draft).toBe("");
+    expect(result.current.dirty).toBe(false);
+    current = failedDetail();
+    await act(async () => { await result.current.reload(); });
+    expect(result.current.draft).toBe(failedMarkdown);
+    expect(result.current.dirty).toBe(false);
+    const edited = `${failedMarkdown}\n离线用户编辑`;
+    act(() => result.current.setDraft(edited));
+    expect(result.current.isDirty()).toBe(true);
+    current = failedDetail();
+    current.plan.failed_draft!.content_hash = "changed-hash";
+    current.plan.failed_draft!.markdown = "服务端的新失败原稿";
+    emitStatus("closed");
+    expect(result.current.draft).toBe(edited);
+    emitStatus("open");
+    await waitFor(() => expect(result.current.detail?.plan.failed_draft?.content_hash).toBe("changed-hash"));
+    expect(result.current.draft).toBe(edited);
+    expect(result.current.dirty).toBe(true);
+    expect(rpc.mock.calls.some(([request]) => ["create", "retry", "save", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it("retry 网络失败复用 UUID，接受后清缓存；查询和重连不自动重试", async () => {
+    let attempts = 0;
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail())
+      : request.action === "retry" ? ++attempts === 1
+        ? Promise.reject(new PlanningRpcError("timeout", "网络未确认"))
+        : Promise.resolve(failedDetail()) : respond(request));
+    const { result } = renderHook(() => usePlanning(scope, planId));
+    await waitFor(() => expect(result.current.detail?.plan.status).toBe("failed"));
+    await act(async () => { await result.current.retry(); });
+    expect(result.current.error).toContain("网络未确认");
+    await act(async () => { await result.current.reload(); });
+    emitStatus("closed");
+    emitStatus("open");
+    await waitFor(() => expect(result.current.service?.available).toBe(true));
+    expect(attempts).toBe(1);
+    await act(async () => { await result.current.retry(); });
+    await act(async () => { await result.current.retry(); });
+    const retries = rpc.mock.calls.map(([request]) => request).filter((request) => request.action === "retry");
+    expect(retries).toHaveLength(3);
+    expect(retries[0].generation_request_id).toMatch(/^[0-9a-f]{8}-[0-9a-f-]{27}$/i);
+    expect(retries[1].generation_request_id).toBe(retries[0].generation_request_id);
+    expect(retries[2].generation_request_id).not.toBe(retries[1].generation_request_id);
+    expect(retries.every((request) => request.plan_id === planId && !request.mission && !request.name && !request.task_id)).toBe(true);
+  });
+
+  it.each(["queued", "running", "completed"] as const)("%s 状态 hook 也拒绝 retry；active failed_draft 不允许 base0 保存", async (status) => {
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail(status)) : respond(request));
+    const { result } = renderHook(() => usePlanning(scope, planId));
+    await waitFor(() => expect(result.current.detail?.plan.status).toBe(status));
+    await act(async () => { await result.current.retry(); });
+    await act(async () => { await result.current.save(); });
+    expect(rpc.mock.calls.some(([request]) => ["retry", "save"].includes(request.action))).toBe(false);
+  });
+
+  it("dirty 或服务不可用时 hook 拒绝重新生成，失败原稿不可交接", async () => {
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail()) : respond(request));
+    const { result } = renderHook(() => usePlanning(scope, planId));
+    await waitFor(() => expect(result.current.detail?.plan.status).toBe("failed"));
+    act(() => result.current.setDraft(`${failedMarkdown}\n用户编辑`));
+    await act(async () => { await result.current.retry(); });
+    expect(result.current.error).toContain("未保存的修改");
+    await act(async () => { await result.current.transfer(); });
+    expect(result.current.error).toContain("请先校验并保存规划");
+    act(() => result.current.setDraft(failedMarkdown));
+    emitStatus("closed");
+    await act(async () => { await result.current.retry(); });
+    expect(result.current.error).toContain("当前不可用");
+    expect(rpc.mock.calls.some(([request]) => ["retry", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it.each(["plan", "workspace"] as const)("切换 %s 清空草稿与 retry 缓存，UUID 不跨绑定复用", async (switchBy) => {
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve({ ...failedDetail(), plan: { ...failedDetail().plan, plan_id: request.plan_id! } })
+      : request.action === "retry" ? Promise.reject(new PlanningRpcError("timeout", "网络未确认")) : respond(request));
+    const original = { workspace: scope, id: planId };
+    const { result, rerender } = renderHook(({ workspace, id }) => usePlanning(workspace, id), { initialProps: original });
+    await waitFor(() => expect(result.current.detail?.plan.status).toBe("failed"));
+    await act(async () => { await result.current.retry(); });
+    act(() => result.current.setDraft("未保存的用户草稿"));
+    const next = switchBy === "plan" ? { ...original, id: "00000000-0000-4000-8000-000000000002" }
+      : { ...original, workspace: { ...scope, project_path: "/tmp/recovery-other" } };
+    rerender(next);
+    await waitFor(() => expect(result.current.detail?.plan.plan_id).toBe(next.id));
+    expect(result.current.draft).toBe(failedMarkdown);
+    expect(result.current.dirty).toBe(false);
+    expect(result.current.error).toBeNull();
+    await act(async () => { await result.current.retry(); });
+    rerender(original);
+    await waitFor(() => expect(result.current.service?.available).toBe(true));
+    await act(async () => { await result.current.retry(); });
+    const retries = rpc.mock.calls.map(([request]) => request).filter((request) => request.action === "retry");
+    expect(retries).toHaveLength(3);
+    expect(new Set(retries.map((request) => request.generation_request_id)).size).toBe(3);
+    expect(retries[1]).toMatchObject({ plan_id: next.id, workspace_scope: next.workspace });
+  });
+
+  it("断连使迟到保存过期，保留失败原稿编辑且不自动重发", async () => {
+    const pendingSave = deferred<PlanningDetail>();
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(failedDetail())
+      : request.action === "save" ? pendingSave.promise : respond(request));
+    const { result } = renderHook(() => usePlanning(scope, planId));
+    await waitFor(() => expect(result.current.detail?.plan.status).toBe("failed"));
+    const edited = `${failedMarkdown}\n断连时保留编辑`;
+    act(() => result.current.setDraft(edited));
+    let saving!: Promise<PlanningDetail | null>;
+    act(() => { saving = result.current.save(); });
+    expect(result.current.busy).toBe("保存");
+    emitStatus("closed");
+    expect(result.current.busy).toBeNull();
+    emitStatus("open");
+    await act(async () => {});
+    await act(async () => { pendingSave.resolve(recoveredDetail(edited)); expect(await saving).toBeNull(); });
+    expect(result.current.detail?.document).toBeNull();
+    expect(result.current.draft).toBe(edited);
+    expect(result.current.dirty).toBe(true);
+    expect(result.current.error).toBeNull();
+    expect(rpc.mock.calls.filter(([request]) => request.action === "save")).toHaveLength(1);
+    expect(rpc.mock.calls.some(([request]) => ["create", "retry", "handoff"].includes(request.action))).toBe(false);
+  });
+
+  it("切计划后旧 retry 的迟到结果不能覆盖新计划或清除新 busy", async () => {
+    const oldRetry = deferred<PlanningDetail>();
+    const newRetry = deferred<PlanningDetail>();
+    const nextId = "00000000-0000-4000-8000-000000000002";
+    const forId = (id: string) => ({ ...failedDetail(), plan: { ...failedDetail().plan, plan_id: id } });
+    rpc.mockImplementation((request) => request.action === "get" ? Promise.resolve(forId(request.plan_id!))
+      : request.action === "retry" ? request.plan_id === planId ? oldRetry.promise : newRetry.promise : respond(request));
+    const { result, rerender } = renderHook(({ id }) => usePlanning(scope, id), { initialProps: { id: planId } });
+    await waitFor(() => expect(result.current.detail?.plan.plan_id).toBe(planId));
+    let oldOperation!: Promise<PlanningDetail | null>;
+    act(() => { oldOperation = result.current.retry(); });
+    rerender({ id: nextId });
+    await waitFor(() => expect(result.current.detail?.plan.plan_id).toBe(nextId));
+    let newOperation!: Promise<PlanningDetail | null>;
+    act(() => { newOperation = result.current.retry(); });
+    await act(async () => { oldRetry.resolve(recoveredDetail("迟到响应")); expect(await oldOperation).toBeNull(); });
+    expect(result.current.detail?.plan.plan_id).toBe(nextId);
+    expect(result.current.busy).toBe("重新生成");
+    expect(result.current.error).toBeNull();
+    await act(async () => { newRetry.resolve(forId(nextId)); await newOperation; });
+    expect(result.current.busy).toBeNull();
+    expect(result.current.draft).toBe(failedMarkdown);
+  });
+
   it("断线保留草稿，重连只查询原规划及版本", async () => {
     const { result } = renderHook(() => usePlanning(scope, planId));
     await waitFor(() => expect(result.current.detail?.document?.revision).toBe(1));

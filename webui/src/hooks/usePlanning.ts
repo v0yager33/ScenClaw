@@ -9,6 +9,10 @@ import { useClient } from "@/providers/ClientProvider";
 export const getPlanningName = (plan: PlanningIndex) => plan.name?.trim() || `仿真任务 ${plan.plan_id.slice(0, 8).toUpperCase()}`;
 export const getPlanningTaskId = (plan: PlanningIndex) => plan.task_id?.trim() || `SIM-${plan.plan_id.replaceAll("-", "").toUpperCase()}`;
 
+export const isPlanningTerminal = (plan: PlanningIndex) => ["failed", "cancelled", "timed_out", "interrupted"].includes(plan.status);
+const planningMarkdown = (detail: PlanningDetail | null) => detail?.document?.markdown ?? detail?.plan.failed_draft?.markdown ?? "";
+const isDraftDirty = (detail: PlanningDetail | null, draft: string) => Boolean(detail && draft !== planningMarkdown(detail));
+
 class StalePlanningRequestError extends Error {}
 
 export function usePlanning(scope: WorkspaceScopePayload | null, planId: string | null, scenarioOptions?: ScenarioGenerationOptions) {
@@ -23,7 +27,7 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
   const [preview, setPreview] = useState<PlanningPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const busyRef = useRef<string | null>(null);
+  const busyRef = useRef<{ label: string; epoch: number } | null>(null);
   const detailRef = useRef(detail);
   const draftRef = useRef(draft);
   detailRef.current = detail;
@@ -31,14 +35,22 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
   const epoch = useRef(0);
   const mounted = useRef(true);
   const generation = useRef<{ binding: string; id: string } | null>(null);
+  const retryId = useRef<{ binding: string; id: string } | null>(null);
   const handoffId = useRef<{ binding: string; id: string } | null>(null);
-  const dirty = Boolean(detail?.document && draft !== detail.document.markdown);
+  const dirty = isDraftDirty(detail, draft);
 
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; epoch.current += 1; };
   }, []);
-  useEffect(() => client.onStatus(setConnection), [client]);
+  useEffect(() => client.onStatus((status) => {
+    if (status !== "open") {
+      epoch.current += 1;
+      busyRef.current = null;
+      setBusy(null);
+    }
+    setConnection(status);
+  }), [client]);
   const request = useCallback(async <T,>(data: Omit<PlanningRequest, "type" | "request_id" | "workspace_scope">): Promise<T> => {
     const current = epoch.current;
     try {
@@ -59,12 +71,14 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
   }, []);
   const apply = useCallback((next: PlanningDetail, force = false) => {
     const previous = detailRef.current;
-    const changed = next.document?.revision !== previous?.document?.revision || next.plan.plan_id !== previous?.plan.plan_id;
-    const wasDirty = previous?.document && draftRef.current !== previous.document.markdown;
+    const changed = next.document?.revision !== previous?.document?.revision || next.plan.plan_id !== previous?.plan.plan_id
+      || next.plan.failed_draft?.content_hash !== previous?.plan.failed_draft?.content_hash
+      || planningMarkdown(next) !== planningMarkdown(previous);
+    const wasDirty = isDraftDirty(previous, draftRef.current);
     detailRef.current = next;
     setDetail(next);
     if (force || (changed && !wasDirty)) {
-      draftRef.current = next.document?.markdown ?? "";
+      draftRef.current = planningMarkdown(next);
       setDraft(draftRef.current);
       setSelected([]);
       setPreview(null);
@@ -81,7 +95,8 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
     epoch.current += 1;
     setDetail(null); detailRef.current = null; draftRef.current = "";
     setDraft(""); setPlans([]); setSelected([]); setPreview(null); setError(null); setService(null);
-    generation.current = null; handoffId.current = null;
+    generation.current = null; retryId.current = null; handoffId.current = null;
+    busyRef.current = null; setBusy(null);
     return () => { epoch.current += 1; };
     // 连接变化由下方恢复逻辑处理，以保留断线时的编辑草稿。
   }, [request, planId]);
@@ -124,14 +139,20 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
 
   const run = async <T,>(label: string, operation: () => Promise<T>): Promise<T | null> => {
     if (busyRef.current) return null;
-    busyRef.current = label;
     const current = epoch.current;
+    const token = { label, epoch: current };
+    busyRef.current = token;
     setBusy(label); setError(null);
     try {
       const result = await operation();
       return mounted.current && current === epoch.current ? result : null;
     } catch (err) { if (current === epoch.current) report(err); return null; }
-    finally { busyRef.current = null; if (mounted.current) setBusy(null); }
+    finally {
+      if (busyRef.current === token) {
+        busyRef.current = null;
+        if (mounted.current) setBusy(null);
+      }
+    }
   };
   const generate = (mission: string, identity: { name?: string; task_id?: string } = {}) => run("生成", async () => {
     const name = identity.name?.trim() ?? "";
@@ -142,14 +163,36 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
     await refreshList().catch(report);
     return next.plan.plan_id;
   });
+  const retry = () => run("重新生成", async () => {
+    const current = detailRef.current;
+    if (!current || current.document || current.plan.revision !== 0 || !isPlanningTerminal(current.plan)) {
+      throw new Error("仅可重新生成尚无文档的终止规划");
+    }
+    if (client.status !== "open" || !service?.available) throw new Error("规划服务当前不可用");
+    if (isDraftDirty(current, draftRef.current)) throw new Error("有未保存的修改，请先保存草稿或还原原稿，再重新生成");
+    const binding = current.plan.plan_id;
+    if (retryId.current?.binding !== binding) retryId.current = { binding, id: crypto.randomUUID() };
+    const next = await request<PlanningDetail>({ action: "retry", plan_id: binding, generation_request_id: retryId.current.id });
+    retryId.current = null;
+    apply(next);
+    await refreshList().catch(report);
+    return next;
+  });
   const loadRevision = (revision: number) => run("加载版本", async () => {
     const next = await request<PlanningDetail>({ action: "get", plan_id: planId!, revision });
     apply(next, true);
   });
   const save = () => run("保存", async () => {
-    if (!detail?.document) return null;
-    const next = await request<PlanningDetail>({ action: "save", plan_id: detail.plan.plan_id,
-      base_revision: detail.document.revision, markdown: draft });
+    const current = detailRef.current;
+    if (!current) return null;
+    const baseRevision = current.document?.revision ?? (current.plan.revision === 0
+      && isPlanningTerminal(current.plan) && current.plan.failed_draft ? 0 : null);
+    if (baseRevision === null) return null;
+    const next = await request<PlanningDetail>({ action: "save", plan_id: current.plan.plan_id,
+      base_revision: baseRevision, markdown: draftRef.current });
+    if (!next.document || next.document.validation.valid === false) {
+      throw new Error("草稿未通过结构检查，未保存；请继续编辑后重试");
+    }
     apply(next, true);
     await refreshList().catch(report);
     return next;
@@ -166,7 +209,8 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
     apply(next); await refreshList();
   });
   const transfer = (document = detail?.document, previewOnly = false) => run(previewOnly ? "预览交接" : "交接", async () => {
-    if (!document || (draftRef.current !== document.markdown && !previewOnly)) throw new Error("请先保存修改");
+    if (!document || document.validation.valid === false) throw new Error("请先校验并保存规划");
+    if (draftRef.current !== document.markdown && !previewOnly) throw new Error("请先保存修改");
     const binding = { plan_id: document.plan_id, revision: document.revision, content_hash: document.content_hash,
       selected_task_ids: mode === "full" ? null : selected,
       ...(scenarioOptions ? { scenario_options: scenarioOptions } : {}) };
@@ -179,8 +223,8 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
     return request<PlanningHandoff>({ action: "handoff", ...binding, handoff_id: handoffId.current.id });
   });
   return { connection, service, plans, detail, draft, setDraft, mode, setMode, selected, setSelected,
-    preview, dirty, busy, error, generate, loadRevision, save, cancel, transfer, reload, refreshList, report,
+    preview, dirty, busy, error, generate, retry, loadRevision, save, cancel, transfer, reload, refreshList, report,
     hasPending: () => Boolean(busyRef.current),
-    isDirty: () => Boolean(detailRef.current?.document && draftRef.current !== detailRef.current.document.markdown),
+    isDirty: () => isDraftDirty(detailRef.current, draftRef.current),
   };
 }

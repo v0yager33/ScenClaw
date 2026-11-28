@@ -121,28 +121,49 @@ class ProviderChatModel:
             raise PlanningClientError("generation_failed", _MESSAGES["generation_failed"], 502) from None
 
 
+def _structure_error(code: str, errors: list[dict]) -> PlanningClientError:
+    error = PlanningClientError(code, _MESSAGES[code])
+    # Counts and static categories only: never expose source labels or exception text.
+    error.validation = {"valid": False, "errors": errors, "warnings": [],
+                        "scope": "structure_only"}
+    return error
+
+
 def _validate_coa(coa) -> list[dict]:
     phases = {phase.phase_id: phase for phase in coa.phases}
     units = {unit.unit_id: unit for unit in coa.units}
     if not phases or not units or not coa.matrix:
-        raise PlanningClientError("unparseable_plan", _MESSAGES["unparseable_plan"])
-    invalid = len(phases) != len(coa.phases) or len(units) != len(coa.units)
-    invalid |= any(not key.strip() for key in (*phases, *units))
-    for items, field in ((coa.effects_chain, "effect_id"), (coa.decision_points, "dp_id")):
+        raise _structure_error("unparseable_plan", [{"code": "missing_matrix", "count": 1}])
+    errors = []
+
+    def issue(code, count):
+        if count:
+            errors.append({"code": code, "count": count})
+
+    for items, field, kind in ((coa.phases, "phase_id", "phase"),
+                               (coa.units, "unit_id", "unit"),
+                               (coa.effects_chain, "effect_id", "effect"),
+                               (coa.decision_points, "dp_id", "decision")):
         ids = [getattr(item, field) for item in items]
-        invalid |= len(ids) != len(set(ids)) or any(not value.strip() for value in ids)
-    invalid |= any(not set(effect.achieved_by).issubset(units) for effect in coa.effects_chain)
-    invalid |= any(point.phase_id not in phases for point in coa.decision_points)
+        issue(f"duplicate_{kind}_id", len(ids) - len(set(ids)))
+        issue("empty_id", sum(not value.strip() for value in ids))
+    issue("unknown_effect_unit", sum(
+        len(set(effect.achieved_by) - units.keys()) for effect in coa.effects_chain))
+    issue("unknown_decision_phase", sum(point.phase_id not in phases for point in coa.decision_points))
     cells, tasks = set(), []
+    duplicate_cells = invalid_cells = empty_actions = 0
     for cell in coa.matrix:
         pair = (cell.phase_id, cell.unit_id)
-        if pair in cells or cell.phase_id not in phases or cell.unit_id not in units:
-            invalid = True
+        if pair in cells:
+            duplicate_cells += 1
+            continue
+        if cell.phase_id not in phases or cell.unit_id not in units:
+            invalid_cells += 1
             continue
         cells.add(pair)
         for index, text in enumerate(cell.actions):
             if not text.strip():
-                invalid = True
+                empty_actions += 1
                 continue
             tasks.append({
                 "id": f"{quote(cell.phase_id, safe='')}:{quote(cell.unit_id, safe='')}:{index}",
@@ -150,10 +171,13 @@ def _validate_coa(coa) -> list[dict]:
                 "unit_id": cell.unit_id, "unit_name": units[cell.unit_id].name,
                 "action_index": index, "text": text,
             })
-    if invalid:
-        raise PlanningClientError("invalid_references", _MESSAGES["invalid_references"])
+    issue("duplicate_matrix_cell", duplicate_cells)
+    issue("invalid_matrix_reference", invalid_cells)
+    issue("empty_action", empty_actions)
+    if errors:
+        raise _structure_error("invalid_references", errors)
     if not tasks:
-        raise PlanningClientError("unparseable_plan", _MESSAGES["unparseable_plan"])
+        raise _structure_error("unparseable_plan", [{"code": "missing_actions", "count": 1}])
     return tasks
 
 
@@ -249,8 +273,9 @@ class EmbeddedPlanningClient:
         parser = module.COATableParser()
         try:
             coa = parser.parse(markdown)
-        except Exception:
-            raise PlanningClientError("unparseable_plan", _MESSAGES["unparseable_plan"]) from None
+        except Exception as exc:
+            category = "ambiguous_alias" if str(exc) == "Ambiguous COA reference alias" else "unparseable_plan"
+            raise _structure_error("unparseable_plan", [{"code": category, "count": 1}]) from None
         tasks = _validate_coa(coa)
         ids = [task["id"] for task in tasks]
         if selected_task_ids is not None and (
@@ -355,7 +380,18 @@ class EmbeddedPlanningClient:
         if model.failed:
             raise PlanningClientError("generation_failed", _MESSAGES["generation_failed"], 502)
         markdown = generation["coa_table"]
-        prepared = await self.prepare(markdown)
+        try:
+            prepared = await self.prepare(markdown)
+        except PlanningClientError as exc:
+            if (exc.code in {"invalid_references", "unparseable_plan"}
+                    and isinstance(markdown, str) and markdown.strip()
+                    and len(markdown.encode("utf-8")) <= self.config.max_payload_bytes):
+                # An invalid original is a draft, never a validated result or revision.
+                exc.failed_draft = {"markdown": markdown, "content_hash": digest(markdown),
+                                    "validation": getattr(exc, "validation", {
+                                        "valid": False, "errors": [{"code": exc.code, "count": 1}],
+                                        "warnings": [], "scope": "structure_only"})}
+            raise
         return {"markdown": markdown, "prepared": prepared, "generation": generation}
 
     async def _run(self, job):
@@ -381,6 +417,8 @@ class EmbeddedPlanningClient:
         except Exception as exc:
             code = exc.code if isinstance(exc, PlanningClientError) and exc.code in _MESSAGES else "generation_failed"
             job["result"] = None
+            if isinstance(exc, PlanningClientError) and getattr(exc, "failed_draft", None):
+                job["failed_draft"] = exc.failed_draft
             self._status(job, "failed", code)
 
     async def close(self):

@@ -154,7 +154,7 @@ async def test_selection_rejected(tmp_path, selection):
 
 @pytest.mark.parametrize("text,code", [
     ("抱歉，无法完成该任务。" * 10, "unparseable_plan"),
-    (TABLE.replace("Transport)", "Inventory)"), "invalid_references"),
+    (TABLE.replace("Transport)", "Inventory)"), "unparseable_plan"),
     (TABLE.replace("| DP1 | Phase_2 |", "| DP1 | Missing |"), "invalid_references"),
     (TABLE.replace("| E1 | 清单准确 | 数量一致 | Inventory |", "| E1 | 清单准确 | 数量一致 | Missing |"), "invalid_references"),
     (TABLE.replace("| E2 |", "| E1 |"), "invalid_references"),
@@ -475,3 +475,165 @@ async def test_gateway_composition_uses_total_config_not_transport(tmp_path, mon
     )
     assert isinstance(http.planning.client, PlanningClient)
     await http.planning.close()
+
+
+async def failed_reference_job(service):
+    job = await submit(service)
+    result = await finished(service, job)
+    store = PlanningStore()
+    index = store.create(service.workspace, job["mission"], job["request_id"],
+                         name="图书馆检查", task_id="LIBRARY-CHECK")
+    saved = store.update_job(service.workspace, index["plan_id"], result)
+    return store, saved, result
+
+
+async def test_failed_source_is_draft_with_safe_diagnostics_not_a_revision(tmp_path):
+    invalid = TABLE.replace("| DP1 | Phase_2 |", "| DP1 | PRIVATE_MISSING_PHASE |")
+    provider = FakeProvider([invalid, json.dumps({"overall_score": 9})])
+    service = client(tmp_path, provider)
+    store, saved, job = await failed_reference_job(service)
+    assert len(provider.calls) == 2  # No automatic model replay or fabricated repair.
+    assert job["status"] == "failed" and job["result"] is None
+    draft = saved["plan"]["failed_draft"]
+    assert draft["markdown"] == invalid and draft["content_hash"] == digest(invalid)
+    assert draft["validation"] == {
+        "valid": False, "errors": [{"code": "unknown_decision_phase", "count": 1}],
+        "warnings": [], "scope": "structure_only",
+    }
+    assert "PRIVATE_MISSING_PHASE" not in json.dumps(draft["validation"])
+    assert saved["document"] is None and saved["plan"]["revision"] == 0
+    assert not (tmp_path / f".nanobot/plans/{saved['plan']['plan_id']}/revisions").exists()
+    assert store.get(tmp_path, saved["plan"]["plan_id"])["plan"]["failed_draft"] == draft
+    before = list(provider.calls)
+    await service.request("GET", f"/v1/plans/{job['job_id']}")
+    assert provider.calls == before
+    await service.close()
+
+
+async def test_validate_and_save_failed_draft_creates_manual_first_revision(tmp_path):
+    invalid = TABLE.replace("| DP1 | Phase_2 |", "| DP1 | Missing |")
+    service = client(tmp_path, FakeProvider([invalid, json.dumps({"overall_score": 9})]))
+    store, saved, job = await failed_reference_job(service)
+    gateway = PlanningGateway(service.config, client=service, store=store)
+    scope = SimpleNamespace(project_path=tmp_path)
+    request = {"action": "save", "plan_id": saved["plan"]["plan_id"],
+               "base_revision": 0, "markdown": TABLE}
+    with pytest.raises(PlanningClientError) as invalid_save:
+        await gateway.handle(None, None, None, scope, {**request, "markdown": invalid})
+    assert invalid_save.value.code == "invalid_references"
+    assert store.get(tmp_path, request["plan_id"])["document"] is None
+    recovered = await gateway.handle(None, None, None, scope, request)
+    index, document = recovered["plan"], recovered["document"]
+    assert index["revision"] == 1 and index["status"] == "completed" and index["error"] is None
+    assert index["name"] == "图书馆检查" and index["task_id"] == "LIBRARY-CHECK"
+    assert index["mission"] == saved["plan"]["mission"]
+    assert "failed_draft" not in index
+    assert document["markdown"] == TABLE and document["validation"]["valid"] is True
+    assert document["recovered_from_draft_hash"] == digest(invalid)
+    assert "generation" not in document and "original_result" not in document
+    assert "source_revision" not in document
+    second = await gateway.handle(None, None, None, scope,
+                                  {**request, "base_revision": 1, "markdown": TABLE + "\n"})
+    assert second["document"]["revision"] == 2 and second["document"]["source_revision"] == 1
+    assert store.get(tmp_path, request["plan_id"], 1)["document"] == document
+    assert service.jobs[job["job_id"]]["failed_draft"]["markdown"] == invalid
+    await gateway.close()
+
+
+async def test_retry_same_identity_is_explicit_idempotent_and_old_job_stays_failed(tmp_path):
+    invalid = TABLE.replace("| DP1 | Phase_2 |", "| DP1 | Missing |")
+    provider = FakeProvider([invalid, json.dumps({"overall_score": 9}),
+                             TABLE, json.dumps({"overall_score": 9})])
+    service = client(tmp_path, provider)
+    store, saved, failed = await failed_reference_job(service)
+    gateway = PlanningGateway(service.config, client=service, store=store)
+    scope = SimpleNamespace(project_path=tmp_path)
+    request = {"action": "retry", "plan_id": saved["plan"]["plan_id"],
+               "generation_request_id": str(uuid4())}
+    responses = await asyncio.gather(*(gateway.handle(None, None, None, scope, request) for _ in range(5)))
+    ids = {response["plan"]["job_id"] for response in responses}
+    assert len(ids) == 1 and failed["job_id"] not in ids
+    retry_job = service.jobs[ids.pop()]
+    if task := service.tasks.get(retry_job["job_id"]):
+        await task
+    result = await gateway.handle(None, None, None, scope, {"action": "get", "plan_id": request["plan_id"]})
+    assert result["plan"]["status"] == "completed" and result["plan"]["revision"] == 1
+    for key in ("plan_id", "name", "task_id", "mission", "input_hash", "request_id"):
+        assert result["plan"][key] == saved["plan"][key]
+    assert len(provider.calls) == 4
+    assert service.jobs[failed["job_id"]]["status"] == "failed"
+    assert service.jobs[failed["job_id"]]["failed_draft"]["markdown"] == invalid
+    assert len(result["plan"]["generation_attempts"]) == 1
+    assert result["plan"]["generation_attempts"][0]["job_id"] == failed["job_id"]
+    again = await gateway.handle(None, None, None, scope, request)
+    assert again == result and len(provider.calls) == 4
+    with pytest.raises(PlanningClientError) as conflict:
+        await gateway.handle(None, None, None, scope, {**request, "generation_request_id": str(uuid4())})
+    assert conflict.value.code == "retry_conflict"
+    assert store.create(tmp_path, saved["plan"]["mission"], saved["plan"]["request_id"],
+                        name="图书馆检查", task_id="LIBRARY-CHECK")["plan_id"] == request["plan_id"]
+    await gateway.close()
+
+
+async def test_retry_active_rejected_and_network_recovery_uses_same_job_id(tmp_path):
+    service = client(tmp_path, FakeProvider(hang=True))
+    store = PlanningStore()
+    index = store.create(tmp_path, "搬迁图书", str(uuid4()))
+    request_id = str(uuid4())
+    pending = store.begin_retry(tmp_path, index["plan_id"], request_id)
+    assert pending["job_id"] is None
+    assert store.begin_retry(tmp_path, index["plan_id"], request_id) == pending
+    gateway = PlanningGateway(service.config, client=service, store=store)
+    scope = SimpleNamespace(project_path=tmp_path)
+    request = {"action": "retry", "plan_id": index["plan_id"], "generation_request_id": request_id}
+    active = await gateway.handle(None, None, None, scope, request)
+    assert (await gateway.handle(None, None, None, scope, request))["plan"]["job_id"] == active["plan"]["job_id"]
+    with pytest.raises(PlanningClientError) as conflict:
+        await gateway.handle(None, None, None, scope, {**request, "generation_request_id": str(uuid4())})
+    assert conflict.value.code == "retry_conflict"
+    await gateway.close()
+
+
+async def test_retry_bounds_request_conflicts_and_stale_jobs_cannot_rebind(tmp_path):
+    store = PlanningStore()
+    index = store.create(tmp_path, "社区图书检查", str(uuid4()))
+    other = store.create(tmp_path, "其它图书检查", str(uuid4()))
+    with pytest.raises(PlanningClientError) as conflict:
+        store.begin_retry(tmp_path, index["plan_id"], other["request_id"])
+    assert conflict.value.code == "idempotency_conflict"
+    first = store.begin_retry(tmp_path, index["plan_id"], str(uuid4()))
+    wrong_job = {"job_id": str(uuid4()), "request_id": index["request_id"],
+                 "input_hash": index["input_hash"], "mission": index["mission"],
+                 "status": "failed", "logs": []}
+    with pytest.raises(PlanningClientError) as stale:
+        store.update_job(tmp_path, index["plan_id"], wrong_job)
+    assert stale.value.code == "content_mismatch"
+    assert store.get(tmp_path, index["plan_id"])["plan"] == first
+    for _ in range(7):
+        store.begin_retry(tmp_path, index["plan_id"], str(uuid4()))
+    with pytest.raises(PlanningClientError) as limit:
+        store.begin_retry(tmp_path, index["plan_id"], str(uuid4()))
+    assert limit.value.code == "retry_limit"
+    assert len(store.get(tmp_path, index["plan_id"])["plan"]["generation_attempts"]) == 8
+
+
+async def test_failed_draft_hash_validation_redaction_and_recovery_without_draft_rejected(tmp_path):
+    service = client(tmp_path)
+    prepared = await service.prepare(TABLE)
+    store = PlanningStore()
+    index = store.create(tmp_path, "图书馆搬迁", str(uuid4()))
+    with pytest.raises(PlanningClientError):
+        store.save(tmp_path, index["plan_id"], 0, TABLE, prepared)
+    validation = {"valid": False, "scope": "structure_only", "errors": [
+        {"code": "unknown_effect_unit", "count": 1, "private_label": "must-not-leak"}], "warnings": []}
+    draft = {"markdown": TABLE, "content_hash": digest(TABLE), "validation": validation}
+    safe = store._check_failed_draft(draft)
+    assert "must-not-leak" not in json.dumps(safe)
+    for bad in ({**draft, "content_hash": "wrong"},
+                {**draft, "validation": {**validation, "valid": True}},
+                {**draft, "validation": {**validation, "errors": [{"code": "private-secret", "count": 1}]}},
+                {**draft, "validation": {**validation, "errors": [{"code": "unknown_effect_unit", "count": True}]}}):
+        with pytest.raises(PlanningClientError) as error:
+            store._check_failed_draft(bad)
+        assert "private-secret" not in str(error.value)
+    await service.close()
