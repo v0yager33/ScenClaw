@@ -18,12 +18,13 @@ metadata:
 | 输入 / 目标 | 入口 | 说明 |
 | --- | --- | --- |
 | 自然语言，保留原默认链路 | `nl_to_afsim`, `generation_mode="ir_compile"` | 模型生成 ScenarioIR，确定性编译生成 AFSIM |
-| 自然语言，模型直接写代码 | `nl_to_afsim`, `generation_mode="llm_direct"` | 不经过 IR，不调用编译器；代码级 ReAct |
+| 自然语言，模型直接写代码 | `nl_to_afsim`, `generation_mode="llm_direct"` | 不经过 IR，不调用编译器；`codegen_strategy` 默认 `react` |
 | 自然语言，先结构化再由模型写代码 | `nl_to_afsim`, `generation_mode="llm_from_ir"` | 校验并冻结模型 IR，再模型写 AFSIM；不调用编译器 |
-| 既有结构化 COA 工具链 / WebUI 固定交接 | `afsim_agent_loop` | 按下文入口 B，保持既有来源和执行范围 |
+| 界面已选择生成模式的任务 / 固定 COA 交接 | `nl_to_afsim` | 读取冻结原文，按界面模式执行入口 A；工具强制应用当前配置 |
+| 未选择新生成模式的既有结构化 COA 工具链 | `afsim_agent_loop` | 按下文入口 B，保持既有来源和执行范围 |
 | Mystic 回放 / Warlock 交互运行 | `afsim-review` Skill | 按需加载手册与环境发现脚本，不把 GUI 启动当作验证成功 |
 
-自由文本不要直接传给 `coa_parse`，该工具依赖结构化表格。既有 WebUI 交接保持入口 B；用户明确选择新的模型代码链路时，先读取 COA，以原文及只读验收条件传入 `request`，不得偷偷改写来源或省略未实现行为。
+自由文本不要直接传给 `coa_parse`，该工具依赖结构化表格。运行上下文存在想定生成选项时，必须使用 `nl_to_afsim`：先读取本会话任务或冻结 COA，以完整原文及只读验收条件传入 `request`，把 `output_path` 设为本会话产物目录。不得改用旧模板工具或自行写最终源码来代替所选模式；不得偷偷改写来源或省略未实现行为。仅未选择新模式的旧 COA 调用保持入口 B。
 
 ## 入口 A：自然语言 → 想定产物
 
@@ -35,9 +36,11 @@ metadata:
 
 ### 模型代码生成与 ReAct
 
-用户要求模型写代码时，明确设置 `llm_direct` 或 `llm_from_ir`。从需求确定平台、时长、组件、输出和验收事件，不固定场景规模、装备值或坐标；参考 `references/code-authoring.md`。该参考随包安装并实际进入代码作者的模型上下文，结果 `skill_context` 记录其标识和内容哈希。
+用户要求模型写代码时，明确设置 `llm_direct` 或 `llm_from_ir`。从需求确定平台、时长、组件、输出和验收事件，不写死测试场景参数。默认 ReAct 将随包安装的 `references/code-authoring.md` 传给模型，结果 `skill_context` 记录参考标识和内容哈希。非作战策略使用独立的编写规则，结果 `authoring_profile` 标识运行范围。
 
-模型动作仅为 `write_code`、`patch_code`、`validate_static`、`run_runtime`、`finish`。补丁必须由模型提出、唯一匹配；每次修改使旧验证失效。保留逐版源文件、模型响应、诊断和源码哈希，不手改最终文件后沿用旧验收。
+默认 `react` 由模型选择 `write_code`、`patch_code`、`validate_static`、`run_runtime` 和 `finish`。在 `llm_direct` 中设置 `codegen_profile="single_file_noncombat"` 时，ReAct 使用非作战编写规则，且只有通过对应的源码校验才允许实跑。非作战单文件模式还可选 `self-ask`（分解、逐问作答、综合写代码）、`step-back`（抽象原则后写代码）、`verify`（先列清单，校验后审查当前哈希）或 `breadth`（独立生成两份，由宿主比较真实验证结果）。这四种在每次写入后由宿主执行校验和已授权的运行；`llm_from_ir` 仍保持 ReAct。
+
+补丁必须由模型提出、唯一匹配；每次修改使旧验证失效。保留逐版源文件、模型响应、诊断和源码哈希，不手改最终文件后沿用旧验收。
 
 - `runtime_validate=false`（默认）：仅静态验证，不能声称 mission 已成功运行。
 - `runtime_validate=true`：明确授权实跑；宿主必须提供运行时发现或用户指定的 `AFSIM_MISSION_EXE`。由现有 ExecTool 工作区 / sandbox guard 检查，不绕过权限。

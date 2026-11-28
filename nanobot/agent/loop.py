@@ -629,10 +629,14 @@ class AgentLoop:
         include_memory_recent_history: bool = True,
     ) -> list[dict[str, Any]]:
         """Build the initial message list for the LLM turn."""
+        from nanobot.webui.session_artifacts import session_artifact_runtime_lines
+
         scope = self.workspace_scopes.for_message(msg, session.metadata)
+        artifact_lines = session_artifact_runtime_lines(session.key, session.metadata, scope.project_path)
         return self.context.build_messages(
             history=history,
             current_message=image_generation_prompt(msg.content, msg.metadata),
+            current_runtime_lines=artifact_lines,
             media=msg.media if msg.media else None,
             channel=msg.channel,
             chat_id=self._runtime_chat_id(msg),
@@ -1145,7 +1149,9 @@ class AgentLoop:
         if self._background_tasks:
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
             self._background_tasks.clear()
-        for name, stack in self._mcp_stacks.items():
+        # MCP transports enter nested AnyIO cancel scopes in connection order.
+        # Unwind them in reverse order on the task that owns the scopes.
+        for name, stack in reversed(tuple(self._mcp_stacks.items())):
             try:
                 await stack.aclose()
             except (RuntimeError, BaseExceptionGroup):

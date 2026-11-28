@@ -1,0 +1,3 @@
+[submodule "task-planning"]
+	path = task_planning
+	url = https://github.com/v0yager33/MissionOrch.git

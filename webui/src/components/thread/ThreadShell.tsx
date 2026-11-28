@@ -2,6 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ClipboardList, SlidersHorizontal } from "lucide-react";
+import { GenerationControls, useScenarioGenerationOptions } from "@/components/planning/GenerationControls";
+import { Button } from "@/components/ui/button";
+import { SessionArtifactsPanel } from "@/components/thread/SessionArtifactsPanel";
 import { FilePreviewPanel } from "@/components/FilePreviewPanel";
 import { PromptNavigator } from "@/components/thread/PromptNavigator";
 import { SessionInfoPopover } from "@/components/thread/SessionInfoPopover";
@@ -11,7 +15,7 @@ import { StreamErrorNotice } from "@/components/thread/StreamErrorNotice";
 import { ThreadViewport, type ThreadViewportHandle } from "@/components/thread/ThreadViewport";
 import { useNanobotStream, type SendImage, type SendOptions } from "@/hooks/useNanobotStream";
 import { useSessionHistory } from "@/hooks/useSessions";
-import { fetchCliApps, fetchMcpPresets, fetchSettings, listSlashCommands } from "@/lib/api";
+import { fetchCliApps, fetchMcpPresets, fetchSettings, fetchSessionArtifacts, listSlashCommands } from "@/lib/api";
 import {
   CLI_APPS_CHANGED_EVENT,
   installedCliAppsFromPayload,
@@ -261,6 +265,23 @@ export function ThreadShell({
   } = useSessionHistory(historyKey);
   const { client, modelName, token } = useClient();
   const [booting, setBooting] = useState(false);
+  const { options: generationOptions, setOptions: setGenerationOptions } = useScenarioGenerationOptions();
+  const [generationSettingsOpen, setGenerationSettingsOpen] = useState(false);
+  const generationEdited = useRef(false);
+  useEffect(() => {
+    generationEdited.current = false;
+    if (generationOptions.runtime_validate) setGenerationOptions({ ...generationOptions, runtime_validate: false });
+  }, [historyKey]);
+  useEffect(() => {
+    if (!generationSettingsOpen || !historyKey) return;
+    let cancelled = false;
+    fetchSessionArtifacts(token, historyKey).then((payload) => {
+      if (!cancelled && !generationEdited.current && payload.scenario_options) {
+        setGenerationOptions({ ...payload.scenario_options, runtime_validate: false });
+      }
+    }).catch(() => { /* Reading preferences never blocks the conversation. */ });
+    return () => { cancelled = true; };
+  }, [generationSettingsOpen, historyKey, token, setGenerationOptions]);
   const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
   const cliApps = useInstalledSettingItems({
     token,
@@ -279,6 +300,8 @@ export function ThreadShell({
   const [settings, setSettings] = useState<SettingsPayload | null>(settingsSnapshot);
   const [heroGreetingKey, setHeroGreetingKey] = useState(randomHeroGreetingKey);
   const [scrollToBottomSignal, setScrollToBottomSignal] = useState(0);
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
+  useEffect(() => { setArtifactsOpen(false); }, [historyKey]);
   const [filePreviewPath, setFilePreviewPath] = useState<string | null>(null);
   const [filePreviewClosing, setFilePreviewClosing] = useState(false);
   const [filePreviewWidth, setFilePreviewWidth] = useState(FILE_PREVIEW_DEFAULT_WIDTH);
@@ -361,13 +384,19 @@ export function ThreadShell({
 
   const withWorkspaceScope = useCallback(
     (options?: SendOptions): SendOptions | undefined => {
-      if (!workspaceScope) return options;
-      return {
+      if (!workspaceScope && !generationEdited.current) return options;
+      const next: SendOptions = {
         ...(options ?? {}),
-        workspaceScope,
+        ...(workspaceScope ? { workspaceScope } : {}),
+        ...(generationEdited.current ? { scenarioOptions: generationOptions } : {}),
       };
+      if (generationEdited.current) {
+        generationEdited.current = false;
+        if (generationOptions.runtime_validate) setGenerationOptions({ ...generationOptions, runtime_validate: false });
+      }
+      return next;
     },
-    [workspaceScope],
+    [workspaceScope, generationOptions, setGenerationOptions],
   );
 
   const refreshModelSettings = useCallback(async () => {
@@ -543,6 +572,7 @@ export function ThreadShell({
   );
 
   const handleOpenFilePreview = useCallback((path: string) => {
+    setArtifactsOpen(false);
     if (filePreviewCloseTimerRef.current !== null) {
       window.clearTimeout(filePreviewCloseTimerRef.current);
       filePreviewCloseTimerRef.current = null;
@@ -719,10 +749,11 @@ export function ThreadShell({
       {t("thread.loadingConversation")}
     </div>
   ) : (
-    <div className="flex w-full flex-col items-center text-center animate-in fade-in-0 slide-in-from-bottom-2 duration-500">
-      <h1 className="text-balance text-[40px] font-normal leading-tight tracking-[-0.045em] text-foreground sm:text-[48px]">
+    <div className="flex w-full flex-col items-center gap-3 text-center animate-in fade-in-0 slide-in-from-bottom-2 duration-500">
+      <h1 className="text-balance text-[clamp(1.75rem,5vw,3rem)] font-normal leading-tight tracking-[-0.045em] text-foreground">
         {t(heroGreetingKey)}
       </h1>
+      {!session && <p className="max-w-sm text-balance text-sm text-muted-foreground">{t("thread.empty.composerHint")}</p>}
     </div>
   );
   const sessionInfoAction = historyKey ? (
@@ -750,8 +781,11 @@ export function ThreadShell({
             minimal={!session && !loading}
             promptNavigatorAction={promptNavigatorAction}
             sessionInfoAction={sessionInfoAction}
+            generationSettingsAction={<Button variant="ghost" size="sm" aria-expanded={generationSettingsOpen} onClick={() => setGenerationSettingsOpen(!generationSettingsOpen)}><SlidersHorizontal className="mr-1 h-4 w-4" />生成配置</Button>}
+            sessionArtifactsAction={historyKey ? <Button variant="ghost" size="sm" aria-expanded={artifactsOpen} onClick={() => { setFilePreviewPath(null); setArtifactsOpen(!artifactsOpen); }}><ClipboardList className="mr-1 h-4 w-4" />任务与想定</Button> : undefined}
           />
         ) : null}
+        {generationSettingsOpen ? <div className="max-h-[45vh] shrink-0 overflow-y-auto border-b p-3"><div className="mx-auto max-w-3xl"><GenerationControls value={generationOptions} onChange={(next) => { generationEdited.current = true; setGenerationOptions(next); }} disabled={isStreaming || booting} runtimeAvailable={!!settings?.afsim?.path_valid} /><p className="mt-2 text-xs text-muted-foreground">修改后随下一条要求发送；打开此面板不会发送消息、重新生成想定或清空输入。</p></div></div> : null}
         <ThreadViewport
           ref={viewportRef}
           messages={displayMessages}
@@ -772,6 +806,7 @@ export function ThreadShell({
           onForkFromMessage={onForkChat ? handleForkFromMessage : undefined}
         />
       </div>
+      {artifactsOpen && historyKey ? <SessionArtifactsPanel sessionKey={historyKey} token={token} onClose={() => setArtifactsOpen(false)} onOpenFile={handleOpenFilePreview} /> : null}
       {filePreviewPath && historyKey ? (
         <FilePreviewPanel
           sessionKey={historyKey}

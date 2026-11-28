@@ -46,6 +46,12 @@ from nanobot.webui.http_utils import (
     query_first as _query_first,
 )
 from nanobot.webui.mcp_presets_api import normalize_mcp_preset_mentions
+from nanobot.webui.scenario_options import (
+    ScenarioOptionsError,
+    bind_scenario_options,
+    get_scenario_options,
+    validate_scenario_options,
+)
 from nanobot.webui.transcription_ws import webui_transcription_event
 from nanobot.webui.websocket_logging import websockets_server_logger
 
@@ -665,6 +671,12 @@ class WebSocketChannel(BaseChannel):
             if scope is None:
                 return
             self._workspaces.persist_scope(new_id, scope)
+            if self.gateway.session_manager is not None:
+                from nanobot.webui.session_artifacts import ensure_session_artifacts
+
+                session = self.gateway.session_manager.get_or_create(f"websocket:{new_id}")
+                ensure_session_artifacts(session, scope.project_path)
+                self.gateway.session_manager.save(session)
             self._attach(connection, new_id)
             await self._send_event(connection, "attached", chat_id=new_id)
             await self._send_event(
@@ -728,6 +740,27 @@ class WebSocketChannel(BaseChannel):
                 await self._send_event(connection, "error", detail="missing content")
                 return
 
+            options_session = None
+            scenario_options = None
+            explicit_options = "scenario_options" in envelope
+            try:
+                if explicit_options:
+                    scenario_options = validate_scenario_options(envelope["scenario_options"])
+                # Handshake authentication is unchanged; denied clients must not
+                # read, inherit or persist any session-owned preferences.
+                if self.is_allowed(client_id) and self.gateway.session_manager is not None:
+                    options_session = self.gateway.session_manager.get_or_create(f"websocket:{cid}")
+                    if not explicit_options:
+                        scenario_options = get_scenario_options(options_session.metadata)
+                        if scenario_options is not None:
+                            scenario_options = {**scenario_options, "runtime_validate": False}
+            except ScenarioOptionsError as exc:
+                await self._send_event(
+                    connection, "error", chat_id=cid,
+                    detail="invalid_scenario_options", reason=exc.reason,
+                )
+                return
+
             raw_media = envelope.get("media")
             media_paths: list[str] = []
             if raw_media is not None:
@@ -766,6 +799,14 @@ class WebSocketChannel(BaseChannel):
             self._attach(connection, cid)
             await self._hydrate_after_subscribe(cid)
             metadata: dict[str, Any] = {"remote": getattr(connection, "remote_address", None)}
+            if self.is_allowed(client_id) and scenario_options is not None:
+                bind_scenario_options(
+                    metadata,
+                    options_session.metadata if explicit_options and options_session is not None else None,
+                    scenario_options=scenario_options,
+                )
+                if explicit_options and options_session is not None:
+                    self.gateway.session_manager.save(options_session)
             if envelope.get("webui") is True:
                 metadata["webui"] = True
                 metadata.update(self._transcripts.client_turn_metadata(envelope.get("turn_id")))

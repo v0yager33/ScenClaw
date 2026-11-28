@@ -1,7 +1,7 @@
 """nanobot 自然语言想定生成入口，保留默认链路并提供可选代码后端。
 
 ir_compile (默认): 自然语言 → LLM ScenarioIR → 确定性编译与静态校验。
-llm_direct: 自然语言 → LLM AFSIM → 代码级 ReAct 校验/修复。
+llm_direct: 自然语言 → LLM AFSIM → 可选代码级策略校验/修复（默认 ReAct）。
 llm_from_ir: 自然语言 → LLM ScenarioIR → LLM AFSIM → 代码级 ReAct。
 
 LLM 后端不调用编译器或模板，输入规格只读，所有代码修订由模型提出。
@@ -43,6 +43,7 @@ from nanobot.afsim import (
     waypoint_times_s,
     write_project,
 )
+from nanobot.afsim.code_strategies import CODEGEN_STRATEGIES
 from nanobot.afsim.requirements import (
     REQUIREMENT_CHECKS_SPEC,
     RequirementCheck,
@@ -2586,6 +2587,10 @@ class ScenarioCompileTool(Tool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
+        from nanobot.webui.scenario_options import legacy_scenario_generation_error
+
+        if error := legacy_scenario_generation_error():
+            return error
         try:
             raw = kwargs.get("scenario_ir_json") or ""
             path = kwargs.get("scenario_ir_path") or ""
@@ -2684,9 +2689,11 @@ class NLToAfsimTool(Tool):
             "validator score and the full repair trace. Optional generation_mode=llm_direct "
             "lets the model author AFSIM directly from natural language; llm_from_ir extracts "
             "a typed specification then lets the model author AFSIM (no template rendering). "
-            "These modes use code-level ReAct with exact model edits and hash-bound validation. "
+            "Both use exact model edits and hash-bound validation. llm_direct additionally accepts "
+            "codegen_strategy=self-ask/step-back/verify/breadth for non-combat single-file simulations; "
+            "react remains the default and can opt into that scope with codegen_profile=single_file_noncombat. "
             "runtime_validate=true authorizes mission execution and runtime-feedback repair; "
-            "AFSIM_MISSION_EXE must be set by the host. No RAG or upstream planner calls."
+            "The host must configure mission.exe in Settings or AFSIM_MISSION_EXE. No RAG or upstream planner calls."
         )
 
     @property
@@ -2708,14 +2715,22 @@ class NLToAfsimTool(Tool):
                 },
                 "generation_mode": {
                     "type": "string", "enum": ["ir_compile", "llm_direct", "llm_from_ir"],
-                    "description": "Default ir_compile preserves deterministic rendering. LLM modes author actual AFSIM code and repair it with ReAct.",
+                    "description": "Default ir_compile preserves deterministic rendering. LLM modes author and repair actual AFSIM code.",
+                },
+                "codegen_strategy": {
+                    "type": "string", "enum": list(CODEGEN_STRATEGIES),
+                    "description": "Optional only with llm_direct; defaults to react. The other strategies use the non-combat single-file profile.",
+                },
+                "codegen_profile": {
+                    "type": "string", "enum": ["single_file_noncombat"],
+                    "description": "Optional only with llm_direct. Gives ReAct the same restricted scope as the four additional strategies.",
                 },
                 "runtime_validate": {
                     "type": "boolean", "description": "Authorize real mission execution in LLM modes. Default false; host sets AFSIM_MISSION_EXE.",
                 },
                 "max_codegen_steps": {
                     "type": "integer", "minimum": 1, "maximum": 32,
-                    "description": "Model action budget for code-level ReAct. Default 12.",
+                    "description": "Model call budget including planning, drafting, repair and review. Default 12.",
                 },
                 "runtime_timeout_s": {
                     "type": "integer", "minimum": 1, "maximum": 600,
@@ -2753,6 +2768,26 @@ class NLToAfsimTool(Tool):
 
     async def execute(self, **kwargs: Any) -> str:
         try:
+            from nanobot.agent.tools.context import current_request_context
+            from nanobot.webui.scenario_options import ScenarioOptionsError, get_scenario_options
+
+            ctx = current_request_context()
+            try:
+                options = get_scenario_options(ctx.metadata) if ctx is not None else None
+            except ScenarioOptionsError as exc:
+                return json.dumps({"success": False, "reason": "invalid_scenario_options",
+                                   "option_error": exc.reason})
+            if options is not None:
+                # RequestContext is task-local; never store preferences on the
+                # shared tool instance or let model kwargs override UI choices.
+                kwargs = dict(kwargs)
+                kwargs.update(options)
+                if options["generation_mode"] != "llm_direct":
+                    kwargs.pop("codegen_strategy", None)
+                    kwargs.pop("codegen_profile", None)
+                elif options["codegen_strategy"] != "react":
+                    kwargs["codegen_profile"] = "single_file_noncombat"
+
             request = (kwargs.get("request") or "").strip()
             if not request:
                 return "Error: 'request' must not be empty."
@@ -2760,6 +2795,16 @@ class NLToAfsimTool(Tool):
             mode = kwargs.get("generation_mode", "ir_compile")
             if mode not in {"ir_compile", "llm_direct", "llm_from_ir"}:
                 return json.dumps({"success": False, "reason": "unknown_generation_mode"})
+            if "codegen_strategy" in kwargs:
+                if kwargs["codegen_strategy"] not in CODEGEN_STRATEGIES:
+                    return json.dumps({"success": False, "reason": "unknown_codegen_strategy"})
+                if mode != "llm_direct":
+                    return json.dumps({"success": False, "reason": "codegen_strategy requires llm_direct"})
+            if "codegen_profile" in kwargs:
+                if kwargs["codegen_profile"] != "single_file_noncombat":
+                    return json.dumps({"success": False, "reason": "unknown_codegen_profile"})
+                if mode != "llm_direct":
+                    return json.dumps({"success": False, "reason": "codegen_profile requires llm_direct"})
             if mode != "ir_compile":
                 import asyncio
 
@@ -2780,6 +2825,7 @@ class NLToAfsimTool(Tool):
                     {
                         "success": False,
                         "out_of_scope": True,
+                        "generation_mode": mode,
                         "reason": result.out_of_scope,
                         "trace": trace,
                     },
@@ -2789,6 +2835,7 @@ class NLToAfsimTool(Tool):
                 return json.dumps(
                     {
                         "success": False,
+                        "generation_mode": mode,
                         "rounds": result.rounds,
                         "message": (
                             "自然语言未能收敛成合法 ScenarioIR。多数情况是规划里缺少"
@@ -2804,6 +2851,7 @@ class NLToAfsimTool(Tool):
             validator = _validator_report(result.afsim_code)
             output: dict[str, Any] = {
                 "success": validator["errors"] == 0,
+                "generation_mode": mode,
                 "runtime_verified": False,
                 "rounds": result.rounds,
                 "scenario_id": result.scenario_ir.get("scenario_id", ""),
@@ -2884,9 +2932,22 @@ def _run_model_codegen(tool: NLToAfsimTool, kwargs: dict[str, Any]) -> str:
                     or isinstance(assertion.get("minimum_count", 1), bool)
                     or assertion.get("minimum_count", 1) < 1):
                 raise ValueError("Invalid event assertion")
-        if kwargs.get("runtime_validate", False) and not os.environ.get("AFSIM_MISSION_EXE"):
-            return json.dumps({"success": False, "runtime_verified": False,
-                               "generation_mode": mode, "reason": "Set host AFSIM_MISSION_EXE for runtime validation"})
+        if kwargs.get("runtime_validate", False):
+            executable = os.environ.get("AFSIM_MISSION_EXE", "")
+            if not executable:
+                from nanobot.config.loader import load_config
+
+                try:
+                    executable = load_config().afsim.mission_exe
+                except Exception:
+                    return json.dumps({"success": False, "runtime_verified": False,
+                                       "generation_mode": mode, "reason": "Unable to load host AFSIM configuration"})
+            if not executable:
+                return json.dumps({"success": False, "runtime_verified": False,
+                                   "generation_mode": mode,
+                                   "reason": "Configure AFSIM mission.exe in Settings or set host AFSIM_MISSION_EXE for runtime validation"})
+            # AfsimCodeReAct._runtime rechecks the executable and uses the
+            # original ExecTool command/workspace/sandbox guards; no exemption.
         parent.mkdir(parents=True, exist_ok=True)
         root = parent / f"codegen_{uuid4().hex[:12]}"
         llm = _make_llm(kwargs)
@@ -2908,6 +2969,8 @@ def _run_model_codegen(tool: NLToAfsimTool, kwargs: dict[str, Any]) -> str:
             llm, root, runtime_validate=bool(kwargs.get("runtime_validate", False)),
             max_steps=int(kwargs.get("max_codegen_steps", 12)), max_tokens=max_tokens,
             runtime_timeout_s=int(kwargs.get("runtime_timeout_s", 30)), exec_tool=policy,
+            strategy=kwargs.get("codegen_strategy", "react"),
+            noncombat=kwargs.get("codegen_profile") == "single_file_noncombat",
         ).run(request, hints, scenario_ir=ir_stage["scenario_ir"] if ir_stage else None,
               acceptance=acceptance)
         result["generation_mode"] = mode

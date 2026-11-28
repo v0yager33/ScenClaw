@@ -202,6 +202,7 @@ export interface ChatSummary {
   /** Unix epoch seconds when this session currently has a turn in flight. */
   runStartedAt?: number | null;
   workspaceScope?: WorkspaceScopePayload | null;
+  taskBinding?: { has_artifacts: boolean; plan_id?: string; revision?: number } | null;
 }
 
 export type WorkspaceAccessMode = "restricted" | "full";
@@ -305,7 +306,63 @@ export interface ProviderModelsPayload {
   fetched_at?: number;
 }
 
+export interface AfsimSettings {
+  mission_exe: string;
+  timeout_s: number;
+  configured: boolean;
+  path_exists: boolean;
+  path_valid: boolean;
+  message?: string;
+}
+
+export interface PlanningSettings {
+  backend?: "embedded" | "http";
+  enabled: boolean;
+  api_base: string;
+  token_configured: boolean;
+  poll_interval_s: number;
+}
+
+export interface PlanningSettingsCheck {
+  enabled: boolean;
+  available: boolean;
+  error?: string | null;
+}
+
+export interface AfsimCheckRun {
+  run_id: string;
+  state: string;
+  process_started?: boolean;
+  exit_code: number | null;
+  simulation_complete_marker: boolean;
+  has_errors: boolean;
+  passed: boolean;
+  elapsed_wall_s: number | null;
+  source_sha256: string;
+  error?: string;
+  evidence_path?: string;
+}
+
+export interface SessionArtifactsPayload {
+  schema_version: number;
+  session_key: string;
+  scenario_options?: ScenarioGenerationOptions;
+  task_path: string | null;
+  output_dir: string | null;
+  scenario_paths: string[];
+  planning: null | {
+    plan_id: string;
+    bound_revision: number;
+    latest_revision: number;
+    mission: string;
+    versions: Array<{ revision: number; created_at?: string; content_hash: string }>;
+    document: PlanningDocument | null;
+  };
+}
+
 export interface SettingsPayload {
+  afsim?: AfsimSettings;
+  planning?: PlanningSettings;
   surface?: RuntimeSurface;
   runtime_surface?: RuntimeSurface;
   runtime_capabilities?: RuntimeCapabilities;
@@ -740,14 +797,20 @@ export interface InboundTurnMetadata {
   turn_seq?: number;
 }
 
-export type PlanningAction = "status" | "list" | "get" | "create" | "save" | "cancel" | "handoff";
+export interface ScenarioGenerationOptions {
+  generation_mode: "ir_compile" | "llm_direct" | "llm_from_ir";
+  codegen_strategy: "react" | "self-ask" | "step-back" | "verify" | "breadth";
+  runtime_validate: boolean;
+}
+
+export type PlanningAction = "status" | "list" | "get" | "create" | "save" | "cancel" | "handoff" | "session_scenario";
 export interface PlanningErrorPayload { code: string; message: string; status?: number }
 export interface PlanningTask {
   id: string; phase_id: string; phase_name: string; unit_id: string;
   unit_name: string; action_index: number; text: string;
 }
 export interface PlanningIndex {
-  plan_id: string; mission: string; revision: number; job_id?: string | null;
+  plan_id: string; name?: string; task_id?: string; mission: string; revision: number; job_id?: string | null;
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | "timed_out" | "interrupted";
   created_at: string; logs?: { type: string; stage: string; ts: string }[];
   error?: PlanningErrorPayload | null;
@@ -772,9 +835,10 @@ export interface PlanningHandoff {
 }
 export interface PlanningRequest {
   type: "planning"; action: PlanningAction; request_id: string; workspace_scope?: WorkspaceScopePayload;
-  plan_id?: string; revision?: number; base_revision?: number; mission?: string;
+  plan_id?: string; revision?: number; base_revision?: number; mission?: string; name?: string; task_id?: string; session_key?: string;
   generation_request_id?: string; markdown?: string; selected_task_ids?: string[] | null;
   content_hash?: string; handoff_id?: string; preview?: boolean;
+  scenario_options?: ScenarioGenerationOptions;
 }
 
 export type InboundEvent =
@@ -948,6 +1012,7 @@ export type Outbound =
       content: string;
       media?: OutboundMedia[];
       image_generation?: OutboundImageGeneration;
+      scenario_options?: ScenarioGenerationOptions;
       cli_apps?: OutboundCliAppMention[];
       mcp_presets?: OutboundMcpPresetMention[];
       workspace_scope?: WorkspaceScopePayload;

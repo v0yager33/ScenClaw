@@ -11,6 +11,7 @@ import re
 import time
 from contextlib import suppress
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -69,6 +70,8 @@ _BROWSER_RESTART_BEHAVIOR_BY_SECTION = {
     "image": "engineRestart",
     "apps": "engineRestart",
     "advanced": "appRestart",
+    "afsim": "none",
+    "planning": "engineRestart",
 }
 
 _NATIVE_RESTART_BEHAVIOR_BY_SECTION = {
@@ -678,6 +681,8 @@ def settings_payload(
     restart_required_sections: list[str] | None = None,
     apply_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    from nanobot.webui.afsim_settings import afsim_payload
+
     config = load_config()
     defaults = config.agents.defaults
     active_preset_name = defaults.model_preset or "default"
@@ -782,6 +787,8 @@ def settings_payload(
         },
         "model_presets": model_presets,
         "providers": providers,
+        "afsim": afsim_payload(config.afsim),
+        "planning": planning_settings_payload(config.planning),
         "web_search": {
             "provider": search_provider,
             "api_key_hint": _mask_secret_hint(search_config.api_key),
@@ -865,6 +872,87 @@ def settings_payload(
         restart_required_sections=restart_required_sections,
         apply_state=apply_state,
     )
+
+
+def planning_settings_payload(planning: Any) -> dict[str, Any]:
+    """Only token presence, never the token or a masked token hint."""
+    return {"backend": planning.backend, "enabled": planning.enabled, "api_base": planning.api_base,
+            "token_configured": bool(planning.api_token.strip()),
+            "poll_interval_s": planning.poll_interval_s}
+
+
+def update_planning_settings(
+    query: QueryParams, *, token_header: str | None = None,
+) -> dict[str, Any]:
+    if set(query) - {"backend", "enabled", "api_base"} or any(len(values) != 1 for values in query.values()):
+        raise WebUISettingsError("Only backend, enabled and api_base query parameters are accepted")
+    if not query and not token_header:
+        raise WebUISettingsError("No planning settings supplied")
+    config = load_config()  # Do not resolve secrets/environment references before saving.
+    planning = config.planning
+    backend = _query_first(query, "backend")
+    if backend is not None:
+        if backend not in {"embedded", "http"}:
+            raise WebUISettingsError("backend must be embedded or http")
+        planning.backend = backend
+    enabled = _query_first(query, "enabled")
+    if enabled is not None:
+        planning.enabled = _parse_bool(enabled, "enabled")
+    api_base = _query_first(query, "api_base")
+    if api_base is not None:
+        api_base = api_base.strip()
+        try:
+            address = urlsplit(api_base)
+            if (address.scheme not in {"http", "https"} or not address.hostname
+                    or address.username is not None or address.password is not None
+                    or address.query or address.fragment
+                    or any(ord(char) < 33 for char in api_base)):
+                raise ValueError
+            address.port  # Validate malformed ports as well.
+        except ValueError:
+            raise WebUISettingsError("api_base must be a credential-free HTTP(S) address without query or fragment") from None
+        planning.api_base = api_base.rstrip("/")
+    if token_header is not None:
+        if (len(token_header.encode("utf-8")) > 8192
+                or any(ord(char) < 32 for char in token_header)):
+            raise WebUISettingsError("Invalid planning token header")
+        # Empty headers must not erase an existing token or its env reference.
+        if token_header.strip():
+            planning.api_token = token_header.strip()
+    save_config(config)
+    return {"planning": planning_settings_payload(planning), "requires_restart": True}
+
+
+async def check_planning_settings() -> dict[str, Any]:
+    from nanobot.webui.planning_client import PlanningClient, PlanningClientError
+
+    try:
+        config = load_config()
+    except Exception:
+        return {"available": False, "error": "invalid_config"}
+    planning = config.planning
+    if planning.backend == "embedded":
+        from nanobot.webui.planning_embedded import check_embedded
+        return check_embedded(config)
+    if not planning.enabled:
+        return {"backend": "http", "enabled": False, "available": False, "error": "disabled"}
+    # Resolve only this client's token/base for transport, never for persistence
+    # or response shaping. Do not touch unrelated provider keys.
+    token = _resolve_env_placeholders(planning.api_token)
+    base = _resolve_env_placeholders(planning.api_base)
+    if not token:
+        return {"backend": "http", "enabled": True, "available": False, "error": "not_configured"}
+    client_config = planning.model_copy(update={"api_token": token, "api_base": base or ""})
+    try:
+        await PlanningClient(client_config).request("GET", "/v1/plans/" + "0" * 32)
+    except PlanningClientError as exc:
+        # A nonexistent sentinel plan is sufficient to verify service/auth reachability.
+        if exc.status == 404:
+            return {"backend": "http", "enabled": True, "available": True, "error": None}
+        return {"backend": "http", "enabled": True, "available": False, "error": exc.code}
+    except Exception:
+        return {"backend": "http", "enabled": True, "available": False, "error": "service_unavailable"}
+    return {"backend": "http", "enabled": True, "available": True, "error": None}
 
 
 def settings_usage_payload() -> dict[str, Any]:

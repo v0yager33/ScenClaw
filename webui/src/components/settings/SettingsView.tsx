@@ -57,6 +57,7 @@ import { useTranslation } from "react-i18next";
 
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { SkillsCatalogSettings } from "@/components/settings/SkillsCatalogSettings";
+import { SimulationSettings } from "@/components/settings/SimulationSettings";
 import { TokenUsageHeatmap } from "@/components/settings/TokenUsageHeatmap";
 import { Button } from "@/components/ui/button";
 import {
@@ -1509,17 +1510,20 @@ export function SettingsView({
         return <SkillsCatalogSettings skills={skills} />;
       case "runtime":
         return (
-          <RuntimeSettings
-            form={form}
-            setForm={setForm}
-            settings={settings}
-            dirty={runtimeDirty}
-            saving={saving}
-            onSave={saveRuntimeSettings}
-            onRestart={restartViaSettingsSurface}
-            isRestarting={isRestarting || hostEngineApplying}
-            requiresRestartPending={pendingRestartSections.runtime}
-          />
+          <div className="space-y-6">
+            <SimulationSettings token={token} settings={settings} />
+            <RuntimeSettings
+              form={form}
+              setForm={setForm}
+              settings={settings}
+              dirty={runtimeDirty}
+              saving={saving}
+              onSave={saveRuntimeSettings}
+              onRestart={restartViaSettingsSurface}
+              isRestarting={isRestarting || hostEngineApplying}
+              requiresRestartPending={pendingRestartSections.runtime}
+            />
+          </div>
         );
       case "advanced":
         return (

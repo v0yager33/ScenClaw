@@ -16,6 +16,8 @@ interface ThreadHeaderProps {
   minimal?: boolean;
   promptNavigatorAction?: ReactNode;
   sessionInfoAction?: ReactNode;
+  sessionArtifactsAction?: ReactNode;
+  generationSettingsAction?: ReactNode;
 }
 
 export function ThreadHeader({
@@ -29,6 +31,8 @@ export function ThreadHeader({
   minimal = false,
   promptNavigatorAction,
   sessionInfoAction,
+  sessionArtifactsAction,
+  generationSettingsAction,
 }: ThreadHeaderProps) {
   const { t } = useTranslation();
 
@@ -61,6 +65,8 @@ export function ThreadHeader({
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
+        {generationSettingsAction}
+        {sessionArtifactsAction}
         {sessionInfoAction}
         {promptNavigatorAction}
         {!hideThemeButton ? (

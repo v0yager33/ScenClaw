@@ -1,4 +1,8 @@
 import type {
+  AfsimSettings,
+  AfsimCheckRun,
+  PlanningSettingsCheck,
+  SessionArtifactsPayload,
   ChatSummary,
   CliAppsPayload,
   FilePreviewPayload,
@@ -105,6 +109,7 @@ export async function listSessions(
     preview?: string;
     run_started_at?: number | null;
     workspace_scope?: WorkspaceScopePayload | null;
+    task_binding?: ChatSummary["taskBinding"];
   };
   const body = await request<{ sessions: Row[] }>(
     `${base}/api/sessions`,
@@ -121,6 +126,7 @@ export async function listSessions(
     preview: s.preview ?? "",
     runStartedAt: s.run_started_at ?? null,
     workspaceScope: s.workspace_scope ?? null,
+    taskBinding: s.task_binding ?? null,
   }));
 }
 
@@ -436,6 +442,39 @@ export async function updateSidebarState(
     `${base}/api/webui/sidebar-state/update?${query}`,
     token,
   );
+}
+
+export function fetchSessionArtifacts(token: string, sessionKey: string, revision?: number): Promise<SessionArtifactsPayload> {
+  const query = revision === undefined ? "" : `?revision=${revision}`;
+  return request(`/api/sessions/${encodeURIComponent(sessionKey)}/artifacts${query}`, token, undefined, API_READ_TIMEOUT_MS);
+}
+
+export function saveAfsimSettings(token: string, missionExe: string, timeoutS: number): Promise<SettingsPayload> {
+  const query = new URLSearchParams({ mission_exe: missionExe, timeout_s: String(timeoutS) });
+  return request(`/api/settings/afsim/update?${query}`, token);
+}
+
+export function checkAfsimSettings(token: string): Promise<{ afsim: AfsimSettings }> {
+  return request("/api/settings/afsim/check", token, undefined, API_READ_TIMEOUT_MS);
+}
+
+export function startAfsimCheck(token: string): Promise<AfsimCheckRun> {
+  return request("/api/settings/afsim/smoke", token, { headers: { "X-ScenClaw-Action": "afsim-smoke" } }, API_READ_TIMEOUT_MS);
+}
+
+export function fetchAfsimCheck(token: string, runId: string): Promise<AfsimCheckRun> {
+  return request(`/api/settings/afsim/runs/${encodeURIComponent(runId)}`, token, undefined, API_READ_TIMEOUT_MS);
+}
+
+export function savePlanningSettings(token: string, enabled: boolean, apiBase: string, apiToken?: string, backend?: "embedded" | "http"): Promise<SettingsPayload> {
+  const query = new URLSearchParams({ enabled: String(enabled), api_base: apiBase });
+  if (backend) query.set("backend", backend);
+  const headers = apiToken ? { "X-ScenClaw-Planning-Token": apiToken } : undefined;
+  return request(`/api/settings/planning/update?${query}`, token, { headers });
+}
+
+export function checkPlanningSettings(token: string): Promise<PlanningSettingsCheck> {
+  return request("/api/settings/planning/check", token, undefined, API_READ_TIMEOUT_MS);
 }
 
 export async function updateSettings(

@@ -12,11 +12,18 @@ import os
 import re
 import shlex
 import subprocess
+from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+from nanobot.afsim.code_strategies import (
+    AUTHORING_PROFILE,
+    CODEGEN_STRATEGIES,
+    CodeStrategy,
+    noncombat_profile_errors,
+)
 from nanobot.afsim.linter import lint_afsim
 from nanobot.agent.tools.scenario_validator_tool import ScenarioValidator
 from nanobot.agent.tools.shell import ExecTool
@@ -49,6 +56,18 @@ reason under 30 words. Never weaken host safety or read-only input constraints.
 Use runtime_attempts for completed workflow milestones, not just recent messages.
 Do not repeat a completed one-time action because it left recent_observations.
 When static_validation_required is true, validate_static must precede run_runtime.
+"""
+
+_NONCOMBAT_REACT_ACTIONS = """Choose one action per response:
+- write_code: {"action":"write_code","code":"complete AFSIM source"}.
+- patch_code: {"action":"patch_code","replacements":[{"old":"unique exact text","new":"replacement"}]}.
+- validate_static: check the current revision after each edit.
+- run_runtime: request mission only if state.runtime_required and current static validation passed.
+- finish: only when the current artifact hash matches all required host verification hashes.
+- unsupported: the request cannot be fulfilled within the non-combat profile.
+After editing, validate the new revision before attempting a further edit or run.
+Use the current static errors or first runtime diagnostic to repair failed revisions.
+Do not repeat a validation or run on an unchanged failed revision; repair the source first.
 """
 
 # This is an execution profile, not a claim to support all AFSIM syntax. Unknown
@@ -278,14 +297,65 @@ def extract_scenario_ir(llm: Any, request: str, hints: dict, *, max_rounds: int 
     return {"success": False, "reason": "ir_extraction_failed", "trace": trace, "compiler_used": False}
 
 
+@dataclass
+class _Revision:
+    code: str = ""
+    folder: Path | None = None
+    number: int = 0
+    static: dict = field(default_factory=dict)
+    runtime: dict = field(default_factory=dict)
+    static_hash: str | None = None
+    runtime_hash: str | None = None
+
+    @property
+    def digest(self) -> str:
+        return _hash(self.code)
+
+    @property
+    def entry(self) -> Path | None:
+        return self.folder / "scenario.txt" if self.folder else None
+
+    def unchanged(self) -> bool:
+        entry = self.entry
+        try:
+            return entry is not None and entry.read_bytes() == self.code.encode("utf-8")
+        except OSError:
+            return False
+
+    def verified(self, runtime_required: bool) -> bool:
+        return bool(self.code and self.unchanged() and self.static.get("ok")
+                    and self.static_hash == self.digest and (not runtime_required or (
+                        self.runtime.get("ok") and self.runtime_hash == self.digest)))
+
+
+def _runtime_feedback(observation: dict) -> dict:
+    """Expose actionable mission evidence to the agent, not a second full log."""
+    feedback = {key: value for key, value in observation.items() if key != "log_excerpt"}
+    if observation.get("exit_code") not in (0, None):
+        # Missing events are merely downstream effects of a parser/load error.
+        feedback.pop("acceptance_errors", None)
+    lines = observation.get("log_excerpt", "").splitlines()
+    for index, line in enumerate(lines):
+        if re.search(r"\*{5}\s+ERROR|Script Exception", line, re.IGNORECASE):
+            feedback["first_diagnostic"] = "\n".join(
+                part.strip() for part in lines[index:index + 3] if part.strip()
+            )[:600]
+            break
+    return feedback
+
+
 class AfsimCodeReAct:
-    """Small code-level action loop at the tool edge; no upstream planner calls."""
+    """Model-authored code loop; strategies share the same host verification gates."""
 
     def __init__(
         self, llm: Any, output_root: Path, *, runtime_validate: bool = False,
         max_steps: int = 12, max_tokens: int = 8192, runtime_timeout_s: int = 30,
-        exec_tool: ExecTool | None = None,
+        exec_tool: ExecTool | None = None, strategy: str = "react", noncombat: bool = False,
     ) -> None:
+        if strategy not in CODEGEN_STRATEGIES:
+            raise ValueError("Unknown codegen strategy")
+        self.strategy = strategy
+        self.noncombat = noncombat or strategy != "react"
         self.llm = llm
         self.root = Path(output_root).resolve()
         self.runtime_validate = runtime_validate
@@ -335,10 +405,19 @@ class AfsimCodeReAct:
                 "warnings": [i.description for i in report.issues if i.severity != "error"],
                 "validation_scope": "partial_static_rules_and_provided_contract"}
 
-    def _runtime(self, folder: Path, code: str, acceptance: dict) -> dict:
-        executable = os.environ.get("AFSIM_MISSION_EXE", "")
+    def _runtime(
+        self, folder: Path, code: str, acceptance: dict, *, mission_exe: str | None = None,
+    ) -> dict:
+        executable = mission_exe or os.environ.get("AFSIM_MISSION_EXE", "")
         if not executable:
-            return {"ok": False, "blocked": True, "error": "Set host AFSIM_MISSION_EXE to enable runtime validation"}
+            from nanobot.config.loader import load_config
+
+            try:
+                executable = load_config().afsim.mission_exe
+            except Exception:
+                return {"ok": False, "blocked": True, "error": "Unable to load host AFSIM configuration"}
+        if not executable:
+            return {"ok": False, "blocked": True, "error": "Configure AFSIM mission.exe in Settings or set host AFSIM_MISSION_EXE to enable runtime validation"}
         exe = Path(executable).expanduser().resolve()
         if not exe.is_file() or exe.name.lower() not in {"mission.exe", "mission"}:
             return {"ok": False, "blocked": True, "error": "AFSIM_MISSION_EXE must be an existing mission executable"}
@@ -423,161 +502,240 @@ class AfsimCodeReAct:
 
     def run(self, request: str, hints: dict | None = None, scenario_ir: dict | None = None,
             acceptance: dict | None = None) -> dict:
-        # Deep copies are used only for reads; the model cannot write specifications.
+        plan = CodeStrategy(self.strategy) if self.strategy != "react" else None
+        if self.noncombat and scenario_ir is not None:
+            raise ValueError("The non-combat codegen profile requires direct natural-language input")
         hints, spec = copy.deepcopy(hints or {}), copy.deepcopy(scenario_ir)
         contract = copy.deepcopy(acceptance or {})
         if spec:
             contract["event_assertions"] = [*contract.get("event_assertions", []), *spec.get("assertions", [])]
             contract["scheduled_engagements"] = spec.get("engagements", [])
         source = {"request": request, "hints": hints, "scenario_ir": spec, "acceptance": contract}
-        source_text = json.dumps(source, ensure_ascii=False, sort_keys=True)
-        source_hash = _hash(source_text)
+        source_hash = _hash(json.dumps(source, ensure_ascii=False, sort_keys=True))
         self.root.mkdir(parents=True, exist_ok=False)
         (self.root / "request.txt").write_bytes(request.encode("utf-8"))
         _json(self.root / "source.json", source)
-        code, folder, version = "", None, 0
-        static, runtime = {}, {}
-        static_hash = runtime_hash = None
+        current = _Revision()
+        versions = 0
+        branches: list[_Revision] = []
         trace = []
         success, reason = False, "max_steps"
         truncated_retry_used = False
         protocol_note = ""
+
+        def observe(action: str, decision: dict) -> dict:
+            nonlocal current, versions
+            if action in {"write_code", "patch_code"}:
+                if action == "write_code":
+                    candidate = decision["code"]
+                    if not isinstance(candidate, str) or not candidate.strip():
+                        raise ValueError("write_code requires complete non-empty source")
+                else:
+                    replacements = decision.get("replacements")
+                    if not current.code or not isinstance(replacements, list) or not replacements:
+                        raise ValueError("patch_code requires current code and non-empty replacements")
+                    candidate = current.code
+                    for replacement in replacements:
+                        old, new = replacement["old"], replacement["new"]
+                        if not isinstance(old, str) or not old or not isinstance(new, str) or candidate.count(old) != 1:
+                            raise ValueError("Each patch old string must occur exactly once")
+                        candidate = candidate.replace(old, new, 1)
+                contents = candidate.encode("utf-8")
+                if len(contents) > 2_000_000:
+                    raise ValueError("Source exceeds 2 MB limit")
+                if plan and phase and phase.drafting and any(candidate == branch.code for branch in branches):
+                    raise ValueError("Draft duplicates another candidate; independently choose a different structure")
+                if plan and not (phase and phase.drafting) and candidate == current.code:
+                    raise ValueError("Repair must change the current source")
+                versions += 1
+                folder = self.root / f"version_{versions:03d}"
+                folder.mkdir()
+                (folder / "scenario.txt").write_bytes(contents)
+                current = _Revision(candidate, folder, versions)
+                if plan:
+                    plan.edited()
+                return {"ok": True, "version": versions, "artifact_hash": current.digest,
+                        "message": "Model-authored revision saved; all verification invalidated"}
+            if action in {"validate_static", "run_runtime"}:
+                if action == "run_runtime":
+                    if not self.runtime_validate:
+                        raise ValueError("Runtime not authorized by caller (runtime_validate=false)")
+                    if not current.static.get("ok") or current.static_hash != current.digest:
+                        raise ValueError("Current source must pass static validation before runtime")
+                if not current.code:
+                    raise ValueError("No source yet")
+                if not current.unchanged():
+                    raise ValueError("Source changed outside the model action loop")
+                if action == "validate_static":
+                    current.static_hash = None
+                    checked = self._static(current.code, hints, spec, contract)
+                    if self.noncombat and (outside_profile := noncombat_profile_errors(current.code)):
+                        checked = {**checked, "ok": False, "errors": [*outside_profile, *checked["errors"]][:60]}
+                    _json(current.folder / "static.json", checked)
+                    current.static = checked
+                    current.static_hash = current.digest if checked["ok"] else None
+                    return checked
+                # Execute each immutable version once; never reuse stale event files.
+                current.runtime_hash = None
+                if not current.runtime:
+                    current.runtime = self._runtime(current.folder, current.code, contract)
+                _json(current.folder / "runtime.json", current.runtime)
+                current.runtime_hash = current.digest if current.runtime.get("ok") else None
+                return current.runtime
+            if action == "finish":
+                if not current.verified(self.runtime_validate):
+                    raise ValueError("Cannot finish: current source lacks required host verification")
+                return {"ok": True, "verified_current_hash": current.digest}
+            if plan:
+                return plan.record(action, decision, current.digest)
+            raise ValueError(f"Unknown action {action}; no arbitrary tools or shell are available")
+
+        def record(action: str, outcome: dict, *, actor: str = "model", note: str = "") -> None:
+            trace.append({"step": step, "phase": phase.name if phase else "act", "actor": actor,
+                          "action": action, "reason": note, "version": current.number,
+                          "artifact_hash": current.digest, "observation": copy.deepcopy(outcome)})
+            _json(self.root / "trace.json", trace)
+
+        def safely_observe(action: str, decision: dict) -> dict:
+            try:
+                return observe(action, decision)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                return {"ok": False, "error": str(exc)[:2000]}
+
         for step in range(1, self.max_steps + 1):
-            decision = {}
-            state = {"version": version, "code": code, "artifact_hash": _hash(code),
-                     "static": static, "runtime": runtime, "validated_artifact_hash": static_hash,
-                     "runtime_artifact_hash": runtime_hash, "runtime_required": self.runtime_validate,
+            phase = plan.phase(bool(current.code), current.verified(self.runtime_validate), len(branches)) if plan else None
+            # Each breadth draft sees the request, not the other draft or its observations.
+            isolated = bool(phase and phase.drafting)
+            view = _Revision() if isolated else current
+            state = {"version": view.number, "code": view.code, "artifact_hash": view.digest,
+                     "static": view.static, "runtime": view.runtime, "validated_artifact_hash": view.static_hash,
+                     "runtime_artifact_hash": view.runtime_hash, "runtime_required": self.runtime_validate,
                      "remaining_calls": self.max_steps - step + 1, "protocol_note": protocol_note,
-                     "static_validation_required": not code or static_hash != _hash(code),
-                     # Keep actual runtime milestones after they leave the short
-                     # observation window; never synthesize success from model text.
+                     "static_validation_required": not view.code or view.static_hash != view.digest,
                      "runtime_attempts": [
-                         {"step": r["step"], "version": r["version"],
-                          "exit_code": r["observation"]["exit_code"],
-                          "simulation_complete": r["observation"].get("simulation_complete", False),
-                          "faults": [str(f)[:300] for f in r["observation"].get("faults", [])[:4]]}
-                         for r in trace if r["action"] == "run_runtime" and "exit_code" in r["observation"]
+                         {"step": row["step"], "version": row["version"],
+                          "exit_code": row["observation"]["exit_code"],
+                          "simulation_complete": row["observation"].get("simulation_complete", False),
+                          "faults": [str(f)[:300] for f in row["observation"].get("faults", [])[:4]]}
+                         for row in (() if isolated else trace)
+                         if row["action"] == "run_runtime" and "exit_code" in row["observation"]
                      ],
-                     "recent_observations": [{"action": r["action"], "observation": r["observation"]}
-                                             for r in trace[-6:]]}
+                     "recent_observations": [{"action": row["action"], "observation": (
+                         _runtime_feedback(row["observation"]) if self.noncombat and row["action"] == "run_runtime"
+                         else row["observation"])} for row in (() if isolated else trace[-6:])]}
+            if self.noncombat:
+                state["runtime"] = _runtime_feedback(view.runtime)
+                system = AUTHORING_PROFILE + "\n"
+                if plan and phase:
+                    state.update(plan.context(phase))
+                    system += "Current phase: " + phase.instruction
+                else:
+                    system += _NONCOMBAT_REACT_ACTIONS
+            else:
+                system = _SYSTEM + "\n\n" + self.authoring_guidance
             try:
                 chat_options = {"temperature": 0.1, "max_tokens": self.max_tokens, "json_object": True}
                 if truncated_retry_used:
                     chat_options["reasoning_effort"] = "low"
-                raw = self.llm.chat([{"role": "system", "content": _SYSTEM + "\n\n" + self.authoring_guidance},
+                raw = self.llm.chat([{"role": "system", "content": system},
                                      {"role": "user", "content": json.dumps(
                                          {"read_only_source": source, "state": state}, ensure_ascii=False)}],
                                     **chat_options)
             except Exception as exc:
-                # Do not put API exceptions/headers/keys or reasoning in evidence.
                 reason = "model_error"
-                trace.append({"step": step, "action": "model_error", "observation": {"ok": False, "error": type(exc).__name__}})
+                record("model_error", {"ok": False, "error": type(exc).__name__})
                 break
             if getattr(self.llm, "last_finish_reason", None) == "length":
-                trace.append({"step": step, "action": "invalid_response", "observation": {
-                    "ok": False, "error": "Model response was truncated; no source/actions applied",
-                    "usage": getattr(self.llm, "last_usage", None)}})
-                _json(self.root / "trace.json", trace)
+                record("invalid_response", {"ok": False, "error": "Model response was truncated; no source/actions applied",
+                                            "usage": getattr(self.llm, "last_usage", None)})
                 reason = "truncated_response"
                 if truncated_retry_used:
                     break
                 truncated_retry_used = True
-                protocol_note = "Previous response hit the token limit. Return one short JSON action, no extra prose/reasoning. Use current code, do not regenerate it just to validate. If an edit is needed, prefer a small exact patch."
-                continue  # One retry within the SAME action budget, not an unbounded loop.
+                protocol_note = "Previous response was truncated. Return only the JSON required in the current phase; no extra prose."
+                continue
             reason = "max_steps"
             secret = getattr(self.llm, "api_key", "")
             if secret and secret in raw:
                 reason = "secret_in_response"
                 break
             (self.root / f"response_{step:03d}.json").write_bytes(raw.encode("utf-8"))
-            action = "invalid_response"
+            action, note = "invalid_response", ""
             try:
                 decision = json.loads(raw)
-                action = decision["action"]
-                observation: dict[str, Any]
-                if action in {"write_code", "patch_code"}:
-                    if action == "write_code":
-                        candidate = decision["code"]
-                        if not isinstance(candidate, str) or not candidate.strip():
-                            raise ValueError("write_code requires complete non-empty source")
-                    else:
-                        if not code or not isinstance(decision.get("replacements"), list) or not decision["replacements"]:
-                            raise ValueError("patch_code requires current code and non-empty replacements")
-                        candidate = code
-                        for replacement in decision["replacements"]:
-                            old, new = replacement["old"], replacement["new"]
-                            if not isinstance(old, str) or not old or not isinstance(new, str) or candidate.count(old) != 1:
-                                raise ValueError("Each patch old string must occur exactly once")
-                            candidate = candidate.replace(old, new, 1)
-                    if len(candidate.encode("utf-8")) > 2_000_000:
-                        raise ValueError("Source exceeds 2 MB limit")
-                    version += 1
-                    folder = self.root / f"version_{version:03d}"
-                    folder.mkdir()
-                    (folder / "scenario.txt").write_bytes(candidate.encode("utf-8"))
-                    code, static, runtime = candidate, {}, {}
-                    static_hash = runtime_hash = None
-                    observation = {"ok": True, "version": version, "artifact_hash": _hash(code), "message": "Model-authored revision saved; all verification invalidated"}
-                elif action == "validate_static":
-                    if not code:
-                        raise ValueError("No source yet")
-                    if (folder / "scenario.txt").read_bytes() != code.encode("utf-8"):
-                        raise ValueError("Source changed outside the model action loop")
-                    static = self._static(code, hints, spec, contract)
-                    static_hash = _hash(code) if static["ok"] else None
-                    observation = static
-                    _json(folder / "static.json", static)
-                elif action == "run_runtime":
-                    if not self.runtime_validate:
-                        raise ValueError("Runtime not authorized by caller (runtime_validate=false)")
-                    if not static.get("ok") or static_hash != _hash(code):
-                        raise ValueError("Current source must pass static validation before runtime")
-                    if (folder / "scenario.txt").read_bytes() != code.encode("utf-8"):
-                        raise ValueError("Source changed outside the model action loop")
-                    # A version is executed once: repeated runs use the immutable
-                    # observation, never mix new/stale event files in the same cwd.
-                    if not runtime:
-                        runtime = self._runtime(folder, code, contract)
-                    runtime_hash = _hash(code) if runtime.get("ok") else None
-                    observation = runtime
-                    _json(folder / "runtime.json", runtime)
-                elif action == "finish":
-                    current = _hash(code)
-                    unchanged = folder is not None and (folder / "scenario.txt").read_bytes() == code.encode("utf-8")
-                    verified = bool(code and unchanged and static.get("ok") and static_hash == current)
-                    if self.runtime_validate:
-                        verified &= runtime.get("ok", False) and runtime_hash == current
-                    if not verified:
-                        raise ValueError("Cannot finish: current source lacks required host verification")
+                if not isinstance(decision, dict) or not isinstance(decision.get("action"), str):
+                    raise ValueError("Response must be a JSON object with a string action")
+                action, note = decision["action"], str(decision.get("reason", ""))[:300]
+                if self.noncombat and action == "unsupported":
+                    reason = "unsupported_request"
+                    record(action, {"ok": False, "error": "Request outside the codegen profile"})
+                    break
+                if phase and action not in phase.actions:
+                    raise ValueError(f"Phase {phase.name} accepts only {', '.join(phase.actions)}")
+                outcome = safely_observe(action, decision)
+            except (ValueError, TypeError) as exc:
+                outcome = {"ok": False, "error": str(exc)[:2000]}
+            record(action, outcome, note=note)
+            protocol_note = outcome.get("error", "")
+            if not outcome["ok"]:
+                continue
+            if not plan:
+                if action == "finish":
                     success, reason = True, "success"
-                    observation = {"ok": True, "verified_current_hash": current}
-                else:
-                    raise ValueError(f"Unknown action {action}; no arbitrary tools or shell are available")
-            except (ValueError, KeyError, TypeError, OSError) as exc:
-                observation = {"ok": False, "error": str(exc)[:2000]}
-            trace.append({"step": step, "action": action, "reason": str(decision.get("reason", ""))[:300] if 'decision' in locals() and isinstance(decision, dict) else "",
-                          "version": version, "artifact_hash": _hash(code), "observation": copy.deepcopy(observation)})
-            _json(self.root / "trace.json", trace)
-            if success:
+                    break
+                continue
+            # For phased runs a successful response has cleared the previous
+            # truncation; any later recovery is still limited by max_steps.
+            truncated_retry_used = False
+            if action in {"write_code", "patch_code"}:
+                checked = safely_observe("validate_static", {})
+                record("validate_static", checked, actor="host")
+                if checked["ok"] and self.runtime_validate:
+                    record("run_runtime", safely_observe("run_runtime", {}), actor="host")
+                if isolated:
+                    branches.append(current)
+                    if len(branches) < 2:
+                        continue
+                    # Choose by observed results, never by a model's candidate rating.
+                    current = max(branches, key=lambda revision: (
+                        revision.verified(self.runtime_validate), bool(revision.static.get("ok")),
+                        revision.static.get("score", 0), -len(revision.static.get("warnings", [])),
+                    ))
+                    record("select_branch", {"ok": True, "selected_version": current.number,
+                           "candidates": [{"version": branch.number, "artifact_hash": branch.digest,
+                                           "static_ok": bool(branch.static.get("ok")),
+                                           "runtime_ok": bool(branch.runtime.get("ok"))} for branch in branches]}, actor="host")
+            if current.verified(self.runtime_validate) and (
+                plan.name != "verify" or plan.reviewed_hash == current.digest
+            ):
+                record("finish", observe("finish", {}), actor="host")
+                success, reason = True, "success"
                 break
-        unchanged = bool(folder and (folder / "scenario.txt").read_bytes() == code.encode("utf-8"))
+
+        unchanged = current.unchanged()
         source_unchanged = (
             source_hash == _hash(json.dumps(source, ensure_ascii=False, sort_keys=True))
             and (self.root / "request.txt").read_bytes() == request.encode("utf-8")
             and json.loads((self.root / "source.json").read_text(encoding="utf-8")) == source
         )
         _json(self.root / "trace.json", trace)
-        result = {"success": success and unchanged and source_unchanged,
-                  "termination_reason": reason, "runtime_verified": success and self.runtime_validate and unchanged,
-                  "validation_scope": "afsim_runtime_and_provided_contract" if success and self.runtime_validate else "partial_static_rules_and_provided_contract",
-                  "compiler_used": False, "rag_used": False, "code_author": "llm", "orchestration": "code_react",
-                  "llm_calls": step, "versions": version, "trace": trace, "afsim_code": code,
-                  "artifact_hash": _hash(code), "validated_artifact_hash": static_hash,
-                  "runtime_artifact_hash": runtime_hash, "source_unchanged": unchanged,
+        passed = success and unchanged and source_unchanged
+        if success and not passed:
+            reason = "artifact_or_input_changed"
+        runtime_verified = passed and self.runtime_validate
+        result = {"success": passed, "termination_reason": reason, "runtime_verified": runtime_verified,
+                  "validation_scope": "afsim_runtime_and_provided_contract" if runtime_verified else "partial_static_rules_and_provided_contract",
+                  "compiler_used": False, "rag_used": False, "code_author": "llm",
+                  "orchestration": f"code_{self.strategy}", "codegen_strategy": self.strategy,
+                  "llm_calls": step, "versions": versions, "trace": trace, "afsim_code": current.code,
+                  "artifact_hash": current.digest, "validated_artifact_hash": current.static_hash,
+                  "runtime_artifact_hash": current.runtime_hash, "source_unchanged": unchanged,
                   "input_unchanged": source_unchanged, "input_hash": source_hash,
-                  "scenario_ir": spec, "static": static, "runtime": runtime,
+                  "scenario_ir": spec, "static": current.static, "runtime": current.runtime,
                   "skill_context": {"name": "afsim-scenario", "reference": "references/code-authoring.md",
-                                    "sha256": _hash(self.authoring_guidance)},
-                  "project": {"project_root": str(self.root), "entry": str(folder / "scenario.txt") if folder else None}}
+                                    "sha256": _hash(self.authoring_guidance)} if not self.noncombat else None,
+                  "authoring_profile": "single_file_noncombat" if self.noncombat else "single_file",
+                  "reviewed_artifact_hash": plan.reviewed_hash if plan else None,
+                  "project": {"project_root": str(self.root), "entry": str(current.entry) if current.entry else None}}
         _json(self.root / "result.json", result)
         return result

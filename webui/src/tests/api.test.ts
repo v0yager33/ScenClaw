@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   createModelConfiguration,
+  fetchSessionArtifacts,
+  startAfsimCheck,
+  savePlanningSettings,
   deleteSession,
   fetchFilePreview,
   fetchCliApps,
@@ -46,6 +49,43 @@ describe("webui API helpers", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("reads only the session-bound artifact revision", async () => {
+    await fetchSessionArtifacts("tok", "websocket:chat-1", 2);
+    expect(fetch).toHaveBeenCalledWith("/api/sessions/websocket%3Achat-1/artifacts?revision=2", expect.objectContaining({ headers: { Authorization: "Bearer tok" } }));
+  });
+
+  it("requires explicit smoke action and keeps planning secrets out of URLs", async () => {
+    await startAfsimCheck("tok");
+    expect(fetch).toHaveBeenCalledWith("/api/settings/afsim/smoke", expect.objectContaining({ headers: { Authorization: "Bearer tok", "X-ScenClaw-Action": "afsim-smoke" } }));
+    await savePlanningSettings("tok", true, "http://127.0.0.1:8502", "test-planning-secret", "http");
+    expect(fetch).toHaveBeenLastCalledWith("/api/settings/planning/update?enabled=true&api_base=http%3A%2F%2F127.0.0.1%3A8502&backend=http", expect.objectContaining({ headers: { Authorization: "Bearer tok", "X-ScenClaw-Planning-Token": "test-planning-secret" } }));
+    expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).includes("test-planning-secret") && !String(url).includes("tok"))).toBe(true);
+    expect(vi.mocked(fetch).mock.calls.at(-1)?.[1]?.body).toBeUndefined();
+  });
+
+  it("serializes embedded backend without a planning token", async () => {
+    await savePlanningSettings("test-auth", true, "http://127.0.0.1:8502", undefined, "embedded");
+    expect(fetch).toHaveBeenLastCalledWith("/api/settings/planning/update?enabled=true&api_base=http%3A%2F%2F127.0.0.1%3A8502&backend=embedded",
+      expect.objectContaining({ headers: { Authorization: "Bearer test-auth" } }));
+    const [url, init] = vi.mocked(fetch).mock.calls.at(-1)!;
+    expect(String(url)).not.toContain("test-auth");
+    expect(init?.body).toBeUndefined();
+  });
+
+  it("maps task_binding plan identity, revision and workspace without title inference", async () => {
+    const binding = { has_artifacts: true, plan_id: "plan-one", revision: 3 };
+    const workspace = { project_path: "D:/tasks/one", access_mode: "restricted" };
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: true, json: async () => ({ sessions: [
+      { key: "websocket:bound", title: "相同标题", created_at: null, updated_at: null, task_binding: binding, workspace_scope: workspace },
+      { key: "websocket:legacy", title: "相同标题", created_at: null, updated_at: null },
+      { key: "websocket:unbound", created_at: null, updated_at: null, task_binding: { has_artifacts: false } },
+    ] }) } as Response);
+    const rows = await listSessions("tok");
+    expect(rows[0]).toMatchObject({ key: "websocket:bound", chatId: "bound", taskBinding: binding, workspaceScope: workspace });
+    expect(rows[1].taskBinding).toBeNull();
+    expect(rows[2].taskBinding).toEqual({ has_artifacts: false });
   });
 
   it("percent-encodes websocket keys when fetching webui-thread snapshot", async () => {

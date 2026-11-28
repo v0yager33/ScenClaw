@@ -1,14 +1,15 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "@/lib/api";
 import { ThreadShell } from "@/components/thread/ThreadShell";
 import { CLI_APPS_CHANGED_EVENT } from "@/lib/cli-app-events";
 import { ClientProvider } from "@/providers/ClientProvider";
-import type { CliAppsPayload, SettingsPayload, UIMessage } from "@/lib/types";
+import type { CliAppsPayload, ScenarioGenerationOptions, SessionArtifactsPayload, SettingsPayload, UIMessage } from "@/lib/types";
 
 const HERO_GREETING_PATTERN =
-  /What should we work on\?|Where should we start\?|What are we building today\?|What should we tackle together\?/;
+  /^(?:Start an AFSIM mission conversation|Describe your AFSIM mission|Build a new AFSIM scenario|Refine mission planning and your AFSIM scenario)$/;
 
 function makeClient() {
   const errorHandlers = new Set<(err: { kind: string }) => void>();
@@ -229,6 +230,222 @@ describe("ThreadShell", () => {
         json: async () => ({}),
       }),
     );
+  });
+
+  describe("generation settings panel", () => {
+    const storageKey = "scenclaw.scenario-generation";
+    function artifacts(key: string, scenario_options?: ScenarioGenerationOptions): SessionArtifactsPayload {
+      return { schema_version: 1, session_key: key, scenario_options,
+        task_path: null, output_dir: null, scenario_paths: [], planning: null };
+    }
+    function afsimSettings() {
+      return { ...modelSettings("deepseek-v4-pro", "deepseek"), afsim: {
+        mission_exe: "D:/AFSIM/bin/mission.exe", timeout_s: 30, configured: true, path_exists: true, path_valid: true,
+      } };
+    }
+    function deferredArtifacts() {
+      let resolve!: (value: SessionArtifactsPayload) => void;
+      const promise = new Promise<SessionArtifactsPayload>((done) => { resolve = done; });
+      return { promise, resolve };
+    }
+    function submit(content: string) {
+      fireEvent.change(screen.getByLabelText("Message input"), { target: { value: content } });
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    }
+    beforeEach(() => {
+      localStorage.removeItem(storageKey);
+      vi.spyOn(api, "fetchSessionArtifacts").mockImplementation(async (_token, key) => artifacts(key));
+    });
+    afterEach(() => { vi.restoreAllMocks(); localStorage.removeItem(storageKey); });
+
+    it("only reads saved options on opening, keeps the draft on collapse, and does not mark read options dirty", async () => {
+      const client = makeClient();
+      const onCreateChat = vi.fn();
+      vi.mocked(api.fetchSessionArtifacts).mockResolvedValue(artifacts("websocket:generation-read", {
+        generation_mode: "llm_direct", codegen_strategy: "verify", runtime_validate: true,
+      }));
+      render(wrap(client, <ThreadShell session={session("generation-read")} title="Read generation settings"
+        onToggleSidebar={() => {}} onCreateChat={onCreateChat} />));
+      await act(async () => {});
+      const input = screen.getByRole("textbox", { name: "Message input" });
+      fireEvent.change(input, { target: { value: "keep this unsent requirement" } });
+      expect(api.fetchSessionArtifacts).not.toHaveBeenCalled();
+      expect(screen.queryByRole("combobox", { name: "想定生成模式" })).not.toBeInTheDocument();
+
+      const toggle = screen.getByRole("button", { name: "生成配置" });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(toggle);
+      await waitFor(() => expect(screen.getByLabelText("智能体模式")).toHaveValue("verify"));
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(api.fetchSessionArtifacts).toHaveBeenCalledTimes(1);
+      expect(api.fetchSessionArtifacts).toHaveBeenCalledWith("tok", "websocket:generation-read");
+      expect(screen.getByLabelText("想定生成模式")).toHaveValue("llm_direct");
+      expect(screen.getByRole("checkbox")).not.toBeChecked();
+      expect(screen.getByRole("textbox", { name: "Message input" })).toBe(input);
+      expect(input).toHaveValue("keep this unsent requirement");
+      expect(client.sendMessage).not.toHaveBeenCalled();
+      expect(client.newChat).not.toHaveBeenCalled();
+      expect(onCreateChat).not.toHaveBeenCalled();
+
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByLabelText("想定生成模式")).not.toBeInTheDocument();
+      expect(input).toHaveValue("keep this unsent requirement");
+      expect(client.sendMessage).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1));
+      expect(client.sendMessage.mock.calls[0]).toEqual(["generation-read", "keep this unsent requirement", undefined,
+        { turnId: expect.any(String) }]);
+      expect(client.sendMessage.mock.calls[0][3]).not.toHaveProperty("scenarioOptions");
+    });
+
+    it("merges edited generation options with workspace scope and composer mentions on the next send", async () => {
+      const client = makeClient();
+      const workspaceScope = { project_path: "D:/scenario-workspace", access_mode: "restricted" as const, restrict_to_workspace: true };
+      vi.spyOn(api, "fetchCliApps").mockResolvedValue({ apps: [{
+        name: "drawio", display_name: "Draw.io", category: "diagrams", description: "Diagram editing", requires: "",
+        source: "harness", entry_point: "cli-anything-drawio", install_supported: true, installed: true,
+        available: true, status: "installed", logo_url: null, brand_color: "#F08705", skill_installed: true,
+      }], installed_count: 1, catalog_updated_at: "2026-11-26" });
+      render(wrap(client, <ThreadShell session={session("generation-edited")} title="Edited settings"
+        onToggleSidebar={() => {}} settingsSnapshot={afsimSettings()} workspaceScope={workspaceScope} />));
+      await waitFor(() => expect(api.fetchCliApps).toHaveBeenCalled());
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("button", { name: "生成配置" }));
+      await waitFor(() => expect(api.fetchSessionArtifacts).toHaveBeenCalledTimes(1));
+      fireEvent.change(screen.getByLabelText("想定生成模式"), { target: { value: "llm_from_ir" } });
+      fireEvent.change(screen.getByLabelText("智能体模式"), { target: { value: "self-ask" } });
+      expect(screen.getByLabelText("想定生成模式")).toHaveValue("llm_direct");
+      expect(screen.getByRole("checkbox")).toBeEnabled();
+      fireEvent.click(screen.getByRole("checkbox"));
+      expect(client.sendMessage).not.toHaveBeenCalled();
+
+      submit("@drawio generate the scenario");
+
+      await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1));
+      expect(client.sendMessage.mock.calls[0]).toEqual(["generation-edited", "@drawio generate the scenario", undefined, {
+        scenarioOptions: { generation_mode: "llm_direct", codegen_strategy: "self-ask", runtime_validate: true },
+        workspaceScope,
+        cliApps: [{ name: "drawio", display_name: "Draw.io", category: "diagrams", entry_point: "cli-anything-drawio",
+          logo_url: null, brand_color: "#F08705" }],
+        turnId: expect.any(String),
+      }]);
+      expect(screen.getByRole("checkbox")).not.toBeChecked();
+      expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({ generation_mode: "llm_direct", codegen_strategy: "self-ask" });
+      expect(client.newChat).not.toHaveBeenCalled();
+    });
+
+    it("consumes dirty options once, omits them on an unedited next turn, and never reuses runtime authorization", async () => {
+      const client = makeClient();
+      render(wrap(client, <ThreadShell session={session("generation-rounds")} title="Generation rounds"
+        onToggleSidebar={() => {}} settingsSnapshot={afsimSettings()} />));
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("button", { name: "生成配置" }));
+      await waitFor(() => expect(api.fetchSessionArtifacts).toHaveBeenCalledTimes(1));
+      fireEvent.change(screen.getByLabelText("智能体模式"), { target: { value: "verify" } });
+      fireEvent.click(screen.getByRole("checkbox"));
+      submit("first generation");
+      await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1));
+      expect(client.sendMessage.mock.calls[0][3]).toEqual({ scenarioOptions: {
+        generation_mode: "llm_direct", codegen_strategy: "verify", runtime_validate: true,
+      }, turnId: expect.any(String) });
+      expect(screen.getByRole("checkbox")).not.toBeChecked();
+
+      await act(async () => { client._emitChat("generation-rounds", { event: "turn_end", chat_id: "generation-rounds" }); });
+      expect(screen.getByLabelText("智能体模式")).toHaveValue("verify");
+      expect(screen.getByRole("checkbox")).toBeEnabled();
+      submit("second requirement without editing options");
+      await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(2));
+      expect(client.sendMessage.mock.calls[1][3]).toEqual({ turnId: expect.any(String) });
+      expect(client.sendMessage.mock.calls[1][3]).not.toHaveProperty("scenarioOptions");
+
+      await act(async () => { client._emitChat("generation-rounds", { event: "turn_end", chat_id: "generation-rounds" }); });
+      fireEvent.change(screen.getByLabelText("智能体模式"), { target: { value: "breadth" } });
+      submit("third requirement with a newly selected strategy");
+      await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(3));
+      expect(client.sendMessage.mock.calls[2][3]).toEqual({ scenarioOptions: {
+        generation_mode: "llm_direct", codegen_strategy: "breadth", runtime_validate: false,
+      }, turnId: expect.any(String) });
+    });
+
+    it("does not overwrite user-edited options when the same session read arrives late", async () => {
+      const client = makeClient();
+      const late = deferredArtifacts();
+      vi.mocked(api.fetchSessionArtifacts).mockReturnValue(late.promise);
+      render(wrap(client, <ThreadShell session={session("generation-user-race")} title="User edit race" onToggleSidebar={() => {}} />));
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("button", { name: "生成配置" }));
+      await waitFor(() => expect(api.fetchSessionArtifacts).toHaveBeenCalledTimes(1));
+      fireEvent.change(screen.getByLabelText("智能体模式"), { target: { value: "breadth" } });
+      await act(async () => { late.resolve(artifacts("websocket:generation-user-race", {
+        generation_mode: "llm_from_ir", codegen_strategy: "react", runtime_validate: true,
+      })); });
+      expect(screen.getByLabelText("想定生成模式")).toHaveValue("llm_direct");
+      expect(screen.getByLabelText("智能体模式")).toHaveValue("breadth");
+      expect(screen.getByRole("checkbox")).not.toBeChecked();
+      expect(client.sendMessage).not.toHaveBeenCalled();
+      submit("send my edited options");
+      await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1));
+      expect(client.sendMessage.mock.calls[0][3]).toEqual({ scenarioOptions: {
+        generation_mode: "llm_direct", codegen_strategy: "breadth", runtime_validate: false,
+      }, turnId: expect.any(String) });
+    });
+
+    it("resets dirty/runtime on session switch and ignores the old session's late read", async () => {
+      const client = makeClient();
+      const oldRead = deferredArtifacts();
+      const newRead = deferredArtifacts();
+      vi.mocked(api.fetchSessionArtifacts).mockImplementation((_token, key) => key === "websocket:generation-old" ? oldRead.promise : newRead.promise);
+      const props = { title: "Switch settings", onToggleSidebar: () => {}, settingsSnapshot: afsimSettings() };
+      const view = render(wrap(client, <ThreadShell session={session("generation-old")} {...props} />));
+      await act(async () => {});
+      fireEvent.click(screen.getByRole("button", { name: "生成配置" }));
+      await waitFor(() => expect(api.fetchSessionArtifacts).toHaveBeenCalledWith("tok", "websocket:generation-old"));
+      fireEvent.change(screen.getByLabelText("智能体模式"), { target: { value: "verify" } });
+      fireEvent.click(screen.getByRole("checkbox"));
+      expect(screen.getByRole("checkbox")).toBeChecked();
+
+      await act(async () => { view.rerender(wrap(client, <ThreadShell session={session("generation-new")} {...props} />)); });
+      await waitFor(() => expect(api.fetchSessionArtifacts).toHaveBeenCalledWith("tok", "websocket:generation-new"));
+      // Runtime must reset immediately, before the new session read completes.
+      expect(screen.getByRole("checkbox")).not.toBeChecked();
+      await act(async () => { newRead.resolve(artifacts("websocket:generation-new", {
+        generation_mode: "llm_from_ir", codegen_strategy: "react", runtime_validate: true,
+      })); });
+      expect(screen.getByLabelText("想定生成模式")).toHaveValue("llm_from_ir");
+      expect(screen.getByLabelText("智能体模式")).toHaveValue("react");
+      await act(async () => { oldRead.resolve(artifacts("websocket:generation-old", {
+        generation_mode: "llm_direct", codegen_strategy: "breadth", runtime_validate: true,
+      })); });
+      expect(screen.getByLabelText("想定生成模式")).toHaveValue("llm_from_ir");
+      expect(screen.getByLabelText("智能体模式")).toHaveValue("react");
+      expect(screen.getByRole("checkbox")).not.toBeChecked();
+      expect(client.sendMessage).not.toHaveBeenCalled();
+      expect(api.fetchSessionArtifacts).toHaveBeenCalledTimes(2);
+      submit("inherit the new session's backend options");
+      await waitFor(() => expect(client.sendMessage).toHaveBeenCalledTimes(1));
+      expect(client.sendMessage.mock.calls[0]).toEqual(["generation-new", "inherit the new session's backend options", undefined,
+        { turnId: expect.any(String) }]);
+      expect(client.sendMessage.mock.calls[0][3]).not.toHaveProperty("scenarioOptions");
+    });
+  });
+
+  it("opens session artifacts without unmounting the composer or creating a chat", async () => {
+    const client = makeClient();
+    vi.mocked(fetch).mockImplementation(async (url) => String(url).includes("/artifacts") ? ({
+      ok: true, status: 200, json: async () => ({ schema_version: 1, session_key: "websocket:artifact-chat", task_path: "scenarios/sessions/artifact-chat/task.md", output_dir: "scenarios/sessions/artifact-chat", scenario_paths: [], planning: null }),
+    }) as Response : ({ ok: false, status: 404, json: async () => ({}) }) as Response);
+    render(wrap(client, <ThreadShell session={session("artifact-chat")} title="Existing conversation" onToggleSidebar={() => {}} />));
+    const input = await screen.findByRole("textbox", { name: "Message input" });
+    fireEvent.change(input, { target: { value: "keep unsent draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "任务与想定" }));
+    await screen.findByRole("button", { name: "查看任务文档" });
+    expect(screen.getByRole("textbox", { name: "Message input" })).toBe(input);
+    expect(input).toHaveValue("keep unsent draft");
+    fireEvent.click(screen.getByRole("button", { name: "关闭任务与想定" }));
+    expect(input).toHaveValue("keep unsent draft");
+    expect(client.newChat).not.toHaveBeenCalled();
+    expect(client.sendMessage).not.toHaveBeenCalled();
   });
 
   it("does not navigate away when clicking the chat title", async () => {

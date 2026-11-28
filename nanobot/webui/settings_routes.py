@@ -17,10 +17,16 @@ from websockets.http11 import Response
 
 from nanobot.agent.tools.mcp import request_mcp_reload
 from nanobot.bus.queue import MessageBus
+from nanobot.webui.afsim_settings import (
+    check_afsim_settings,
+    smoke_runs,
+    update_afsim_settings,
+)
 from nanobot.webui.cli_apps_api import cli_apps_action, cli_apps_payload
 from nanobot.webui.mcp_presets_api import mcp_presets_settings_action
 from nanobot.webui.settings_api import (
     WebUISettingsError,
+    check_planning_settings,
     create_model_configuration,
     decorate_settings_payload,
     login_oauth_provider,
@@ -32,6 +38,7 @@ from nanobot.webui.settings_api import (
     update_image_generation_settings,
     update_model_configuration,
     update_network_safety_settings,
+    update_planning_settings,
     update_provider_settings,
     update_transcription_settings,
     update_web_search_settings,
@@ -82,6 +89,12 @@ class WebUISettingsRouter:
     async def dispatch(self, request: WsRequest, path: str) -> Response | None:
         if path == "/api/settings":
             return self._handle_settings(request)
+        if path in {
+            "/api/settings/afsim/update", "/api/settings/afsim/check",
+            "/api/settings/afsim/smoke", "/api/settings/planning/update",
+            "/api/settings/planning/check",
+        } or path.startswith("/api/settings/afsim/runs/"):
+            return await self._handle_afsim_planning_settings(request, path)
         if path == "/api/settings/usage":
             return self._handle_settings_usage(request)
         if path == "/api/settings/update":
@@ -192,6 +205,48 @@ class WebUISettingsRouter:
                 )
             )
         )
+
+    async def _handle_afsim_planning_settings(
+        self, request: WsRequest, path: str,
+    ) -> Response:
+        if not self._authorized(request):
+            return self._unauthorized()
+        # These routes use the gateway's established GET/no-body contract.
+        if getattr(request, "method", "GET") != "GET":
+            return self._error_response(405, "Only GET is supported")
+        try:
+            query = self._query(request)
+            if path == "/api/settings/afsim/update":
+                payload = update_afsim_settings(query)
+            elif path == "/api/settings/planning/update":
+                # Backend selection is a validated scalar query field; remote tokens stay headers-only.
+                payload = update_planning_settings(
+                    query, token_header=request.headers.get("X-ScenClaw-Planning-Token"),
+                )
+                payload = self._with_restart_state(payload, section="planning")
+            else:
+                if query:
+                    raise WebUISettingsError("This check does not accept query parameters")
+                if path == "/api/settings/afsim/check":
+                    payload = check_afsim_settings()
+                elif path == "/api/settings/planning/check":
+                    payload = await check_planning_settings()
+                elif path == "/api/settings/afsim/smoke":
+                    authorization = request.headers.get("Authorization", "")
+                    if not authorization.startswith("Bearer ") or not authorization[7:].strip():
+                        return self._unauthorized()
+                    if request.headers.get("X-ScenClaw-Action") != "afsim-smoke":
+                        raise WebUISettingsError("Explicit X-ScenClaw-Action: afsim-smoke is required", status=403)
+                    payload = await smoke_runs.start()
+                else:
+                    payload = smoke_runs.status(path.removeprefix("/api/settings/afsim/runs/"))
+        except WebUISettingsError as exc:
+            return self._error_response(exc.status, exc.message)
+        except Exception:
+            # Never log request URLs, headers, config values or exception text:
+            # planning token updates arrive exclusively through a secret header.
+            return self._error_response(500, "Settings check or update failed")
+        return self._json_response(payload)
 
     def _handle_settings_usage(self, request: WsRequest) -> Response:
         if not self._authorized(request):

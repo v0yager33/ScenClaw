@@ -145,7 +145,7 @@ class AgentDefaults(Base):
     )  # Max characters for tool hint display (e.g. "$ cd …/project && npm test")
     reasoning_effort: str | None = None  # low / medium / high / adaptive / none — LLM thinking effort; None preserves the provider default
     timezone: str = "UTC"  # IANA timezone, e.g. "Asia/Shanghai", "America/New_York"
-    bot_name: str = "nanobot"  # Display name shown in CLI prompts (e.g. "{name} is thinking...")
+    bot_name: str = "ScenClaw"  # Display name; package and CLI command remain nanobot.
     bot_icon: str = "🐈"  # Short icon (emoji or text) shown next to the bot name in CLI; "" to omit
     unified_session: bool = False  # Share one session across all channels (single-user multi-device)
     disabled_skills: list[str] = Field(default_factory=list)  # Skill names to exclude from loading (e.g. ["summarize", "skill-creator"])
@@ -351,10 +351,19 @@ class ToolsConfig(Base):
     ssrf_whitelist: list[str] = Field(default_factory=list)  # CIDR ranges to exempt from SSRF blocking (e.g. ["100.64.0.0/10"] for Tailscale)
 
 
-class PlanningConfig(Base):
-    """独立 MissionOrch 服务；私有地址仍需显式 SSRF 白名单。"""
+class AfsimConfig(Base):
+    """Local mission runner for the fixed, non-combat Settings smoke check."""
 
-    enabled: bool = False
+    mission_exe: str = ""
+    timeout_s: int = Field(default=15, ge=1, le=60)
+
+
+class PlanningConfig(Base):
+    """Embedded planner; HTTP private targets still require the SSRF whitelist."""
+
+    backend: Literal["embedded", "http"] = "embedded"
+    enabled: bool = True
+    job_timeout_s: float = Field(default=600, gt=0, le=3600)
     api_base: str = "http://127.0.0.1:8502"
     api_token: str = Field(default="", repr=False)
     request_timeout_s: float = Field(default=30, gt=0, le=300)
@@ -381,6 +390,7 @@ class Config(BaseSettings):
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     trajectory: TrajectoryConfig = Field(default_factory=TrajectoryConfig)
     planning: PlanningConfig = Field(default_factory=PlanningConfig)
+    afsim: AfsimConfig = Field(default_factory=AfsimConfig)
     model_presets: dict[str, ModelPresetConfig] = Field(
         default_factory=dict,
         validation_alias=AliasChoices("modelPresets", "model_presets"),

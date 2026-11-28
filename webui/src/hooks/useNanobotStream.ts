@@ -12,6 +12,7 @@ import { hasPendingAgentActivity } from "@/lib/activity-timeline";
 import type { StreamError } from "@/lib/nanobot-client";
 import type {
   InboundEvent,
+  ScenarioGenerationOptions,
   OutboundCliAppMention,
   OutboundImageGeneration,
   OutboundMcpPresetMention,
@@ -424,6 +425,7 @@ export interface SendOptions {
   cliApps?: OutboundCliAppMention[];
   mcpPresets?: OutboundMcpPresetMention[];
   workspaceScope?: WorkspaceScopePayload | null;
+  scenarioOptions?: ScenarioGenerationOptions;
 }
 
 export function useNanobotStream(

@@ -15,6 +15,7 @@ import { SessionSearchDialog } from "@/components/SessionSearchDialog";
 import { SettingsView, type SettingsSectionKey } from "@/components/settings/SettingsView";
 import { ThreadShell } from "@/components/thread/ThreadShell";
 import { PlanningView } from "@/components/planning/PlanningView";
+import { TaskWorkbench } from "@/components/planning/TaskWorkbench";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 
 import { useSessions } from "@/hooks/useSessions";
@@ -72,7 +73,7 @@ const SIDEBAR_WIDTH = 272;
 const SIDEBAR_RAIL_WIDTH = 56;
 const TOKEN_REFRESH_MARGIN_MS = 30_000;
 const TOKEN_REFRESH_MIN_DELAY_MS = 5_000;
-type ShellView = "chat" | "settings" | "apps" | "skills" | "planning";
+type ShellView = "chat" | "settings" | "apps" | "skills" | "planning" | "workbench";
 type ShellRoute = {
   view: ShellView;
   activeKey: string | null;
@@ -111,7 +112,8 @@ function readShellRoute(): ShellRoute {
   const hash = window.location.hash.startsWith("#")
     ? window.location.hash.slice(1)
     : window.location.hash;
-  if (!hash || hash === "/" || hash === "/new") return defaultShellRoute();
+  if (!hash || hash === "/") return { view: "workbench", activeKey: null, settingsSection: "overview" };
+  if (hash === "/new") return defaultShellRoute();
 
   const [path, query = ""] = hash.split("?", 2);
   const params = new URLSearchParams(query);
@@ -134,6 +136,7 @@ function readShellRoute(): ShellRoute {
   if (path === "/skills") {
     return { view: "skills", activeKey, settingsSection: "skills" };
   }
+  if (path === "/workbench") return { view: "workbench", activeKey, settingsSection: "overview" };
   if (path === "/planning" || /^\/planning\/[a-fA-F0-9-]{36}$/.test(path)) {
     return { view: "planning", activeKey, settingsSection: "overview", planId: path.slice(10) || null };
   }
@@ -948,9 +951,10 @@ function Shell({
   }, [forkChat, navigate, sessions, sidebarState.title_overrides, t]);
 
   const onOpenPlanning = useCallback(() => {
-    if (routeRef.current.view === "planning") return;
-    if (navigate({ view: "planning", activeKey, settingsSection: "overview", planId: null })) {
-      setPlanningWorkspaceScope(activeWorkspaceScope);
+    if (routeRef.current.view === "workbench") return;
+    const fromPlanning = routeRef.current.view === "planning";
+    if (navigate({ view: "workbench", activeKey, settingsSection: "overview" })) {
+      if (!fromPlanning) setPlanningWorkspaceScope(activeWorkspaceScope);
       setMobileSidebarOpen(false);
     }
   }, [activeKey, activeWorkspaceScope, navigate]);
@@ -965,6 +969,15 @@ function Shell({
       setPlanningWorkspaceScope(normalizeWorkspaceScope(scope));
     }
   }, [activeKey, navigate]);
+
+  const onScenarioRegistered = useCallback(async (chatId: string, scope: WorkspaceScopePayload | null) => {
+    rememberChat(chatId, scope);
+    await refresh();
+  }, [rememberChat, refresh]);
+
+  const onWorkbenchScopeChange = useCallback((scope: WorkspaceScopePayload) => {
+    setPlanningWorkspaceScope(normalizeWorkspaceScope(scope));
+  }, []);
 
   const onPlanningHandoff = useCallback(async (chatId: string, scope: WorkspaceScopePayload | null) => {
     rememberChat(chatId, scope);
@@ -1382,8 +1395,8 @@ function Shell({
     : t("app.brand");
 
   useEffect(() => {
-    if (view === "planning") {
-      document.title = "任务规划 · nanobot";
+    if (view === "planning" || view === "workbench") {
+      document.title = view === "workbench" ? "任务规划工作台 · ScenClaw" : "任务规划";
       return;
     }
     if (view === "settings") {
@@ -1427,7 +1440,7 @@ function Shell({
     onOpenSkills,
     onOpenPlanning,
     onOpenSearch: onOpenSessionSearch,
-    activeUtility: view === "apps" || view === "skills" || view === "planning" ? view : null,
+    activeUtility: view === "workbench" ? "planning" as const : view === "apps" || view === "skills" || view === "planning" ? view : null,
     onToggleArchived,
     pinnedKeys: sidebarState.pinned_keys,
     archivedKeys: sidebarState.archived_keys,
@@ -1613,14 +1626,23 @@ function Shell({
                 onOpenModelSettings={onOpenModelSettings}
               />
             </div>
+            {view === "workbench" && (
+              <div className="absolute inset-0 flex flex-col" style={showHostChrome ? { paddingTop: "2.85rem" } : undefined}>
+                <TaskWorkbench scope={planningWorkspaceScope ?? activeWorkspaceScope} workspaces={workspaces}
+                  sessions={sessions} loading={loading} onNewPlan={() => onSelectPlanningPlan(null)} onOpenPlan={onSelectPlanningPlan}
+                  onOpenChat={onSelectChat} onRegistered={onScenarioRegistered} onScopeChange={onWorkbenchScopeChange} onToggleSidebar={toggleSidebar}
+                  afsimConfigured={!!settingsSnapshot?.afsim?.path_valid} />
+              </div>
+            )}
             {view === "planning" && (
               <div className="absolute inset-0 flex flex-col" style={showHostChrome ? { paddingTop: "2.85rem" } : undefined}>
                 <PlanningView planId={planningPlanId} scope={planningWorkspaceScope ?? activeWorkspaceScope}
                   workspaces={workspaces} onSelectPlan={onSelectPlanningPlan} onHandoff={onPlanningHandoff}
-                  onScopeChange={onPlanningScopeChange} onToggleSidebar={toggleSidebar} onLeaveGuardChange={setPlanningLeaveGuard} />
+                  onScopeChange={onPlanningScopeChange} onToggleSidebar={toggleSidebar} onLeaveGuardChange={setPlanningLeaveGuard}
+                  onBackWorkbench={onOpenPlanning} onRegistered={onScenarioRegistered} afsimConfigured={!!settingsSnapshot?.afsim?.path_valid} />
               </div>
             )}
-            {view !== "chat" && view !== "planning" && (
+            {view !== "chat" && view !== "planning" && view !== "workbench" && (
               <div className="absolute inset-0 flex flex-col">
                 <SettingsView
                   theme={theme}

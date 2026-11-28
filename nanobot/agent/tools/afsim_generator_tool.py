@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from nanobot.agent.tools.base import Tool
+from nanobot.webui.scenario_options import legacy_scenario_generation_error
 
 # ═══════════════════════════════════════════════════════
 # COA Action → AFSIM Route 映射规则
@@ -162,6 +163,8 @@ class AFSIMGenerateTool(Tool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
+        if error := legacy_scenario_generation_error():
+            return error
         try:
             coa_data = json.loads(kwargs["coa_data_json"])
             coords = json.loads(kwargs["coords_json"])

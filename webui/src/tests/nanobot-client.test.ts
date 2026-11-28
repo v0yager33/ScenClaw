@@ -567,6 +567,51 @@ describe("NanobotClient", () => {
     });
   });
 
+  it.each([false, true])("serializes scenarioOptions as scenario_options with runtime=%s without losing mentions, scope or media", (runtime_validate) => {
+    const client = planningClient();
+    const scenarioOptions = { generation_mode: "llm_direct" as const, codegen_strategy: "verify" as const, runtime_validate };
+    const cliApps = [{ name: "drawio", display_name: "Draw.io", entry_point: "cli-anything-drawio" }];
+    const mcpPresets = [{ name: "browserbase", transport: "streamableHttp", configured: true }];
+    const workspaceScope = { project_path: "D:/scenario-project", access_mode: "restricted" as const, restrict_to_workspace: true };
+    const media = [{ data_url: "data:image/png;base64,AAAA", name: "reference.png" }];
+    const imageGeneration = { enabled: true, aspect_ratio: "16:9" };
+    const options = { scenarioOptions, cliApps, mcpPresets, workspaceScope, imageGeneration, turnId: "scenario-turn" };
+
+    client.sendMessage("scenario-chat", "@drawio @browserbase revise scenario", media, options);
+
+    const frame = JSON.parse(lastSocket().sent.at(-1)!);
+    expect(frame).toEqual({
+      type: "message", chat_id: "scenario-chat", content: "@drawio @browserbase revise scenario",
+      scenario_options: scenarioOptions, cli_apps: cliApps, mcp_presets: mcpPresets,
+      workspace_scope: workspaceScope, image_generation: imageGeneration, media,
+      turn_id: "scenario-turn", webui: true,
+    });
+    expect(frame).not.toHaveProperty("scenarioOptions");
+    expect(options.scenarioOptions).toEqual({ generation_mode: "llm_direct", codegen_strategy: "verify", runtime_validate });
+    client.close();
+  });
+
+  it("omits scenario_options on the next message rather than reusing the previous runtime authorization", () => {
+    const client = planningClient();
+    const workspaceScope = { project_path: "D:/scenario-project", access_mode: "restricted" as const };
+    const cliApps = [{ name: "drawio" }];
+    const mcpPresets = [{ name: "browserbase" }];
+    client.sendMessage("scenario-chat", "first", undefined, {
+      scenarioOptions: { generation_mode: "llm_direct", codegen_strategy: "breadth", runtime_validate: true },
+      workspaceScope, cliApps, mcpPresets, turnId: "first-turn",
+    });
+    expect(JSON.parse(lastSocket().sent.at(-1)!)).toHaveProperty("scenario_options.runtime_validate", true);
+
+    client.sendMessage("scenario-chat", "second", undefined, { workspaceScope, cliApps, mcpPresets, turnId: "second-turn" });
+
+    const frame = JSON.parse(lastSocket().sent.at(-1)!);
+    expect(frame).not.toHaveProperty("scenario_options");
+    expect(frame).toEqual({ type: "message", chat_id: "scenario-chat", content: "second",
+      workspace_scope: workspaceScope, cli_apps: cliApps, mcp_presets: mcpPresets,
+      turn_id: "second-turn", webui: true });
+    client.close();
+  });
+
   it("includes image generation options in outbound messages", () => {
     const client = new NanobotClient({
       url: "ws://test",

@@ -3,6 +3,7 @@ import type {
   InboundEvent,
   Outbound,
   PlanningRequest,
+  ScenarioGenerationOptions,
   OutboundCliAppMention,
   OutboundImageGeneration,
   OutboundMcpPresetMention,
@@ -431,6 +432,7 @@ export class NanobotClient {
       cliApps?: OutboundCliAppMention[];
       mcpPresets?: OutboundMcpPresetMention[];
       workspaceScope?: WorkspaceScopePayload | null;
+      scenarioOptions?: ScenarioGenerationOptions;
       turnId?: string;
     },
   ): void {
@@ -444,6 +446,7 @@ export class NanobotClient {
       ...(options?.cliApps?.length ? { cli_apps: options.cliApps } : {}),
       ...(options?.mcpPresets?.length ? { mcp_presets: options.mcpPresets } : {}),
       ...(options?.workspaceScope ? { workspace_scope: options.workspaceScope } : {}),
+      ...(options?.scenarioOptions ? { scenario_options: options.scenarioOptions } : {}),
       ...(options?.turnId ? { turn_id: options.turnId } : {}),
       webui: true,
     };

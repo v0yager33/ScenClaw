@@ -315,6 +315,10 @@ class GatewayHTTPHandler:
         if m:
             return self._handle_file_preview(request, m.group(1))
 
+        m = re.match(r"^/api/sessions/([^/]+)/artifacts$", got)
+        if m:
+            return self._handle_session_artifacts(request, m.group(1))
+
         m = re.match(r"^/api/sessions/([^/]+)/automations$", got)
         if m:
             return self._handle_session_automations(request, m.group(1))
@@ -428,6 +432,47 @@ class GatewayHTTPHandler:
             )
         except WebUIFilePreviewError as e:
             return _http_error(e.status, e.message)
+        return _http_json_response(payload)
+
+    def _handle_session_artifacts(self, request: WsRequest, key: str) -> Response:
+        if not self.check_api_token(request):
+            return _http_error(401, "Unauthorized")
+        if self.session_manager is None:
+            return _http_error(503, "session manager unavailable")
+        decoded_key = _decode_api_key(key)
+        if decoded_key is None:
+            return _http_error(400, "invalid session key")
+        if not _is_websocket_channel_session_key(decoded_key):
+            return _http_error(404, "session not found")
+        if re.fullmatch(r"[A-Za-z0-9_:-]{1,64}", decoded_key.split(":", 1)[1]) is None:
+            return _http_error(400, "invalid session key")
+        data = self.session_manager.read_session_file(decoded_key)
+        if data is None or data.get("key") != decoded_key:
+            return _http_error(404, "session not found")
+        query = _parse_query(request.path)
+        raw_revision = _query_first(query, "revision")
+        revision = None
+        if raw_revision is not None:
+            if (len(query["revision"]) != 1
+                    or re.fullmatch(r"[1-9][0-9]{0,8}", raw_revision) is None):
+                return _http_error(400, "invalid revision")
+            revision = int(raw_revision)
+        from nanobot.webui.planning_client import PlanningClientError
+        from nanobot.webui.session_artifacts import session_artifacts_payload
+
+        try:
+            payload = session_artifacts_payload(
+                decoded_key, data.get("metadata", {}),
+                self.workspaces.scope_for_session_key(decoded_key).project_path,
+                revision=revision,
+            )
+        except PlanningClientError as exc:
+            return _http_error(exc.status, str(exc))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return _http_error(409, "invalid session artifacts or planning data")
+        except OSError:
+            self._log.exception("failed to read session artifacts")
+            return _http_error(500, "failed to read session artifacts")
         return _http_json_response(payload)
 
     def _handle_session_automations(self, request: WsRequest, key: str) -> Response:

@@ -2,13 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PlanningRpcError } from "@/lib/nanobot-client";
 import type {
   ConnectionStatus, PlanningDetail, PlanningHandoff, PlanningIndex, PlanningPreview,
-  PlanningRequest, PlanningStatus, WorkspaceScopePayload,
+  PlanningRequest, PlanningStatus, ScenarioGenerationOptions, WorkspaceScopePayload,
 } from "@/lib/types";
 import { useClient } from "@/providers/ClientProvider";
 
+export const getPlanningName = (plan: PlanningIndex) => plan.name?.trim() || `仿真任务 ${plan.plan_id.slice(0, 8).toUpperCase()}`;
+export const getPlanningTaskId = (plan: PlanningIndex) => plan.task_id?.trim() || `SIM-${plan.plan_id.replaceAll("-", "").toUpperCase()}`;
+
 class StalePlanningRequestError extends Error {}
 
-export function usePlanning(scope: WorkspaceScopePayload | null, planId: string | null) {
+export function usePlanning(scope: WorkspaceScopePayload | null, planId: string | null, scenarioOptions?: ScenarioGenerationOptions) {
   const { client } = useClient();
   const [connection, setConnection] = useState<ConnectionStatus>(client.status);
   const [service, setService] = useState<PlanningStatus | null>(null);
@@ -27,7 +30,7 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
   draftRef.current = draft;
   const epoch = useRef(0);
   const mounted = useRef(true);
-  const generation = useRef<{ mission: string; id: string } | null>(null);
+  const generation = useRef<{ binding: string; id: string } | null>(null);
   const handoffId = useRef<{ binding: string; id: string } | null>(null);
   const dirty = Boolean(detail?.document && draft !== detail.document.markdown);
 
@@ -130,9 +133,12 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
     } catch (err) { if (current === epoch.current) report(err); return null; }
     finally { busyRef.current = null; if (mounted.current) setBusy(null); }
   };
-  const generate = (mission: string) => run("生成", async () => {
-    if (generation.current?.mission !== mission) generation.current = { mission, id: crypto.randomUUID() };
-    const next = await request<PlanningDetail>({ action: "create", mission, generation_request_id: generation.current.id });
+  const generate = (mission: string, identity: { name?: string; task_id?: string } = {}) => run("生成", async () => {
+    const name = identity.name?.trim() ?? "";
+    const task_id = identity.task_id?.trim() ?? "";
+    const binding = JSON.stringify({ mission, name, task_id });
+    if (generation.current?.binding !== binding) generation.current = { binding, id: crypto.randomUUID() };
+    const next = await request<PlanningDetail>({ action: "create", mission, name, task_id, generation_request_id: generation.current.id });
     await refreshList().catch(report);
     return next.plan.plan_id;
   });
@@ -162,7 +168,8 @@ export function usePlanning(scope: WorkspaceScopePayload | null, planId: string 
   const transfer = (document = detail?.document, previewOnly = false) => run(previewOnly ? "预览交接" : "交接", async () => {
     if (!document || (draftRef.current !== document.markdown && !previewOnly)) throw new Error("请先保存修改");
     const binding = { plan_id: document.plan_id, revision: document.revision, content_hash: document.content_hash,
-      selected_task_ids: mode === "full" ? null : selected };
+      selected_task_ids: mode === "full" ? null : selected,
+      ...(scenarioOptions ? { scenario_options: scenarioOptions } : {}) };
     if (previewOnly) {
       const data = await request<PlanningPreview>({ action: "handoff", ...binding, preview: true });
       setPreview(data); return null;

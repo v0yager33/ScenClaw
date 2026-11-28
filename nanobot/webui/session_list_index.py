@@ -23,8 +23,11 @@ from nanobot.session.manager import (
     _message_preview_text,
     _metadata_title,
 )
+from nanobot.webui.planning_client import PlanningClientError
+from nanobot.webui.planning_store import identifier, revision_number
+from nanobot.webui.session_artifacts import _binding, _output_dir
 
-_INDEX_VERSION = 1
+_INDEX_VERSION = 2
 _INDEX_FILENAME = ".webui_session_index.json"
 
 
@@ -106,12 +109,49 @@ def _file_signature(path: Path) -> dict[str, int]:
     return {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size}
 
 
+def _task_binding(session_key: str, metadata: Any) -> dict[str, Any]:
+    """Project only validated binding identifiers, never raw metadata or paths."""
+    empty = {"has_artifacts": False}
+    if (not isinstance(metadata, dict) or not isinstance(session_key, str)
+            or not session_key.startswith("websocket:")):
+        return empty
+    try:
+        artifacts, source = _binding(session_key, metadata)
+        result = {"has_artifacts": artifacts is not None}
+        if source is not None:
+            # _binding validates source paths only when artifacts are present.
+            _output_dir(session_key, source)
+            result.update(plan_id=identifier(source.get("plan_id")),
+                          revision=revision_number(source.get("revision")))
+        return result
+    except (PlanningClientError, ValueError, TypeError):
+        return empty
+
+
+def _valid_task_binding(value: Any) -> bool:
+    if not isinstance(value, dict) or type(value.get("has_artifacts")) is not bool:
+        return False
+    if set(value) == {"has_artifacts"}:
+        return True
+    if set(value) != {"has_artifacts", "plan_id", "revision"}:
+        return False
+    try:
+        return (isinstance(value["plan_id"], str)
+                and identifier(value["plan_id"]) == value["plan_id"]
+                and revision_number(value["revision"]) == value["revision"])
+    except (PlanningClientError, ValueError, TypeError):
+        return False
+
+
 def _indexed_row_matches_file(row: dict[str, Any], path: Path) -> bool:
+    if set(row) != {"key", "created_at", "updated_at", "title", "preview", "file",
+                    "mtime_ns", "size", "task_binding"}:
+        return False
     if not all(isinstance(row.get(key), str) for key in ("key", "created_at", "updated_at")):
         return False
     if not isinstance(row.get("title", ""), str) or not isinstance(row.get("preview", ""), str):
         return False
-    if row.get("file") != path.name:
+    if row.get("file") != path.name or not _valid_task_binding(row.get("task_binding")):
         return False
     try:
         signature = _file_signature(path)
@@ -128,6 +168,8 @@ def _public_row(sessions_dir: Path, row: dict[str, Any]) -> dict[str, Any]:
         "title": row.get("title", ""),
         "preview": row.get("preview", ""),
         "path": str(sessions_dir / str(row.get("file", ""))),
+        "task_binding": {key: value for key, value in row["task_binding"].items()
+                         if key in {"has_artifacts", "plan_id", "revision"}},
     }
 
 
@@ -162,6 +204,7 @@ def _indexed_row_for_session(session: Session, path: Path) -> dict[str, Any]:
         "created_at": session.created_at.isoformat(),
         "updated_at": session.updated_at.isoformat(),
         "title": _metadata_title(session.metadata),
+        "task_binding": _task_binding(session.key, session.metadata),
         "preview": _preview_from_messages(session.messages),
         "file": path.name,
         "mtime_ns": signature["mtime_ns"],
@@ -212,6 +255,8 @@ def _scan_session_row(session_manager: SessionManager, path: Path) -> dict[str, 
                 "created_at": data.get("created_at"),
                 "updated_at": data.get("updated_at"),
                 "title": _metadata_title(data.get("metadata", {})),
+                "task_binding": _task_binding(data.get("key") or fallback_key,
+                                              data.get("metadata", {})),
                 "preview": preview or fallback_preview,
                 "file": path.name,
                 "mtime_ns": signature["mtime_ns"],

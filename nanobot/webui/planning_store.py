@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -33,6 +35,35 @@ def revision_number(value) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise PlanningClientError("invalid_revision", "版本号必须为正整数")
     return value
+
+
+def planning_identity(plan: dict) -> dict:
+    """Project stable display identity for old records without rewriting history."""
+    plan_id = identifier(plan["plan_id"])
+    return {
+        "name": plan.get("name") or f"仿真任务 {plan_id[:8].upper()}",
+        "task_id": plan.get("task_id") or f"SIM-{UUID(plan_id).hex.upper()}",
+    }
+
+
+def _identity_input(name, task_id) -> dict:
+    values = {}
+    for key, value in (("name", name), ("task_id", task_id)):
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise PlanningClientError("invalid_task_identity", "任务名称和任务 ID 必须为文本")
+        values[key] = value.strip()
+    if (len(values["name"]) > 80
+            or any(unicodedata.category(char) in {"Cc", "Cs"} for char in values["name"])):
+        raise PlanningClientError("invalid_task_name", "任务名称最多 80 个字符，不能含控制字符")
+    if values["task_id"] and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", values["task_id"]) is None:
+        raise PlanningClientError("invalid_task_id", "任务 ID 最多 64 位，只能使用字母、数字、短横线和下划线")
+    return values
+
+
+def _identity_hash(values: dict) -> str:
+    return digest(json.dumps(values, ensure_ascii=False, sort_keys=True))
 
 
 class PlanningStore:
@@ -98,7 +129,8 @@ class PlanningStore:
                 if folder.name.startswith("."):
                     continue
                 plan_id = identifier(folder.name)
-                plans.append(self._read(root, f".nanobot/plans/{plan_id}/plan.json"))
+                index = self._read(root, f".nanobot/plans/{plan_id}/plan.json")
+                plans.append({**index, **planning_identity(index)})
             return sorted(plans, key=lambda plan: plan["created_at"], reverse=True)
 
     def get(self, root: Path, plan_id: str, revision: int | None = None) -> dict:
@@ -130,20 +162,32 @@ class PlanningStore:
                 if (document.get("plan_id") != plan_id or document.get("revision") != selected
                         or digest(document["markdown"]) != document["content_hash"]):
                     raise PlanningClientError("content_mismatch", "规划版本内容校验失败", 409)
-            return {"plan": index, "document": document}
+            return {"plan": {**index, **planning_identity(index)}, "document": document}
 
-    def create(self, root: Path, mission: str, request_id: str) -> dict:
+    def create(self, root: Path, mission: str, request_id: str, *, name=None, task_id=None) -> dict:
         with self.lock:
             request_id = identifier(request_id)
             if not isinstance(mission, str) or not mission.strip() or len(mission) > 65536:
                 raise PlanningClientError("invalid_mission", "请输入有效的任务描述")
-            for index in self.list(root):
+            values = _identity_input(name, task_id)
+            identity_hash = _identity_hash(values)
+            existing = self.list(root)
+            for index in existing:
                 if index["request_id"] == request_id:
-                    if index["input_hash"] != digest(mission):
-                        raise PlanningClientError("idempotency_conflict", "请求 ID 已用于不同任务", 409)
+                    if (index["input_hash"] != digest(mission)
+                            or index.get("identity_hash", _identity_hash({"name": "", "task_id": ""})) != identity_hash):
+                        raise PlanningClientError("idempotency_conflict", "请求 ID 已用于不同任务或任务标识", 409)
                     return index
+            used_ids = {index["task_id"].casefold() for index in existing}
+            if values["task_id"] and values["task_id"].casefold() in used_ids:
+                raise PlanningClientError("task_id_conflict", "任务 ID 已存在，请使用其它 ID", 409)
             plan_id = str(uuid4())
+            identity = planning_identity({"plan_id": plan_id, **values})
+            while identity["task_id"].casefold() in used_ids:
+                plan_id = str(uuid4())
+                identity = planning_identity({"plan_id": plan_id, **values})
             index = {"plan_id": plan_id, "request_id": request_id, "mission": mission,
+                     **identity, "identity_hash": identity_hash,
                      "input_hash": digest(mission), "revision": 0, "job_id": None,
                      "status": "interrupted", "created_at": timestamp(), "updated_at": timestamp(), "logs": []}
             self._write(root, f".nanobot/plans/{plan_id}/plan.json", index)

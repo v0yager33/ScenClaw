@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from nanobot.agent.tools.base import Tool
+from nanobot.webui.scenario_options import legacy_scenario_generation_error
 
 # ═══════════════════════════════════════════════════════
 # 数据结构
@@ -947,6 +948,8 @@ class AFSIMAgentLoopTool(Tool):
         }
 
     async def execute(self, **kwargs: Any) -> str:
+        if error := legacy_scenario_generation_error():
+            return error
         from nanobot.agent.tools._afsim_orchestrator import OrchestrationOptions
 
         try:

@@ -13,13 +13,14 @@ const toggleThemeSpy = vi.fn();
 const updateUrlSpy = vi.fn();
 const attachSpy = vi.fn();
 const sendMessageSpy = vi.fn();
+const newChatSpy = vi.fn();
 const rememberChatSpy = vi.fn();
 const planningSpy = vi.fn<(request: Omit<PlanningRequest, "type" | "request_id">) => Promise<unknown>>();
 let mockConnectionStatus: ConnectionStatus = "idle";
 const runStatusHandlers = new Set<(chatId: string, startedAt: number | null) => void>();
 let mockSessions: ChatSummary[] = [];
 const HERO_GREETING_PATTERN =
-  /What should we work on\?|Where should we start\?|What are we building today\?|What should we tackle together\?/;
+  /Start an AFSIM mission conversation|Describe your AFSIM mission|Build a new AFSIM scenario|Refine mission planning and your AFSIM scenario/;
 
 function setNavigatorPlatform(platform: string): void {
   Object.defineProperty(window.navigator, "platform", {
@@ -158,7 +159,11 @@ vi.mock("@/hooks/useSessions", async (importOriginal) => {
         error: null,
         refresh: refreshSpy,
         rememberChat,
-        createChat: createChatSpy,
+        createChat: async (workspaceScope?: WorkspaceScopePayload | null) => {
+          const chatId = await createChatSpy(workspaceScope);
+          rememberChat(chatId, workspaceScope);
+          return chatId;
+        },
         forkChat: async () => "fork-chat",
         getSessionAutomations: getSessionAutomationsSpy,
         deleteChat: async (key: string, options?: { deleteAutomations?: boolean }) => {
@@ -216,7 +221,7 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
     getRunStartedAt = () => null;
     getGoalState = () => undefined;
     sendMessage = sendMessageSpy;
-    newChat = vi.fn();
+    newChat = newChatSpy;
     attach = attachSpy;
     close = vi.fn();
     updateUrl = updateUrlSpy;
@@ -224,6 +229,11 @@ vi.mock("@/lib/nanobot-client", async (importOriginal) => {
 
   return { ...actual, NanobotClient: MockClient };
 });
+
+vi.mock("@/components/planning/ScenarioWorkspace", () => ({
+  ScenarioWorkspace: ({ sessionKey, onContinueChat }: { sessionKey: string; onContinueChat: () => void }) =>
+    <section aria-label="想定产物工作区"><span>{sessionKey}</span><button onClick={onContinueChat}>继续聊天 / 补充要求</button></section>,
+}));
 
 import { deriveWsUrl, fetchBootstrap } from "@/lib/bootstrap";
 import App from "@/App";
@@ -241,13 +251,14 @@ describe("App layout", () => {
     toggleThemeSpy.mockReset();
     attachSpy.mockReset();
     sendMessageSpy.mockReset();
+    newChatSpy.mockReset();
     rememberChatSpy.mockReset();
     mockConnectionStatus = "idle";
     planningSpy.mockReset().mockImplementation(async (request) => request.action === "status"
       ? { enabled: false, available: false, poll_interval_s: 2, error: { code: "not_configured", message: "未启用规划" } }
       : { plans: [] });
     runStatusHandlers.clear();
-    window.history.replaceState(null, "", "/");
+    window.history.replaceState(null, "", "/#/new");
     setNavigatorPlatform("Linux x86_64");
     localStorage.removeItem("nanobot-webui.sidebar");
     localStorage.removeItem("nanobot-webui.sidebar.completed-runs.v1");
@@ -270,16 +281,61 @@ describe("App layout", () => {
     vi.useRealTimers();
   });
 
-  it("从侧栏进入规划页并保留原聊天挂载", async () => {
+  it("空 hash 真正默认任务工作台，不创建会话或发送消息", async () => {
+    window.history.replaceState(null, "", "/");
+    mockConnectionStatus = "open";
+    const { container } = render(<App />);
+    expect(await screen.findByRole("region", { name: "任务规划工作台" })).toBeInTheDocument();
+    expect(document.title).toBe("任务规划工作台 · ScenClaw");
+    expect(window.location.hash).toBe("");
+    expect(container.querySelector("main .invisible")).toBeInTheDocument();
+    expect(newChatSpy).not.toHaveBeenCalled();
+    expect(createChatSpy).not.toHaveBeenCalled();
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+    const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    expect(within(sidebar).getByRole("button", { name: "任务规划" })).toHaveAttribute("aria-current", "page");
+    fireEvent.click(within(sidebar).getByRole("button", { name: "New chat" }));
+    await waitFor(() => expect(window.location.hash).toBe("#/new"));
+    expect(container.querySelector("main .invisible")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "任务规划工作台" })).not.toBeInTheDocument();
+    expect(screen.getByText(HERO_GREETING_PATTERN)).toBeInTheDocument();
+    expect(createChatSpy).not.toHaveBeenCalled();
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it("显式 #/new 保持普通聊天，可主动发送第一轮", async () => {
+    mockConnectionStatus = "open";
+    mockFetchRoutes({ "/api/settings": { ...baseSettingsPayload(), providers: [{ name: "openai", label: "OpenAI", configured: true }] } });
+    const { container } = render(<App />);
+    await screen.findByText(HERO_GREETING_PATTERN);
+    expect(window.location.hash).toBe("#/new");
+    expect(container.querySelector("main .invisible")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "任务规划工作台" })).not.toBeInTheDocument();
+    expect(createChatSpy).not.toHaveBeenCalled();
+    const input = screen.getByRole("textbox", { name: i18n.t("thread.composer.inputAria") });
+    fireEvent.change(input, { target: { value: "显式普通聊天首轮" } });
+    const send = screen.getByRole("button", { name: i18n.t("thread.composer.send") });
+    await waitFor(() => expect(send).toBeEnabled());
+    fireEvent.click(send);
+    await waitFor(() => expect(sendMessageSpy).toHaveBeenCalledWith("chat-1", "显式普通聊天首轮", undefined, expect.any(Object)));
+    expect(createChatSpy).toHaveBeenCalledTimes(1);
+    expect(planningSpy.mock.calls.some(([request]) => ["create", "handoff", "session_scenario"].includes(request.action))).toBe(false);
+  });
+
+  it("从侧栏进入工作台及新建规划并保留原聊天挂载", async () => {
     mockConnectionStatus = "open";
     const { container } = render(<App />);
     await waitFor(() => expect(connectSpy).toHaveBeenCalled());
     const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
+    expect(await screen.findByText(i18n.t("thread.empty.composerHint"))).toBeInTheDocument();
     fireEvent.click(within(sidebar).getByRole("button", { name: "任务规划" }));
-    expect(await screen.findByRole("heading", { name: "任务规划" })).toBeInTheDocument();
-    expect(window.location.hash).toContain("#/planning");
+    expect(await screen.findByRole("region", { name: "任务规划工作台" })).toBeInTheDocument();
+    expect(window.location.hash).toBe("#/workbench");
     expect(await screen.findByText(/未启用规划/)).toBeInTheDocument();
-    expect(document.title).toBe("任务规划 · nanobot");
+    expect(document.title).toBe("任务规划工作台 · ScenClaw");
+    fireEvent.click(screen.getByRole("button", { name: "新建任务规划" }));
+    expect(await screen.findByRole("heading", { name: "任务规划" })).toBeInTheDocument();
+    expect(window.location.hash).toBe("#/planning");
     expect(container.querySelector(".invisible")).toBeInTheDocument();
     fireEvent.click(within(sidebar).getByRole("button", { name: "New chat" }));
     expect(await screen.findByText(HERO_GREETING_PATTERN)).toBeInTheDocument();
@@ -297,6 +353,9 @@ describe("App layout", () => {
     });
     render(<App />);
     expect(await screen.findByText("恢复原规划")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "仿真任务 00000000" })).toBeInTheDocument();
+    expect(screen.getByText("任务 ID：SIM-00000000000040008000000000000001")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "恢复原规划" })).not.toBeInTheDocument();
     expect(planningSpy).toHaveBeenCalledWith(expect.objectContaining({ action: "get", plan_id: id }));
     expect(planningSpy.mock.calls.some(([request]) => request.action === "create")).toBe(false);
   });
@@ -333,9 +392,16 @@ describe("App layout", () => {
     const { container } = render(<App />);
     await screen.findByText("完整 Markdown");
     await screen.findByText(scope.project_path);
-    const handoffButton = screen.getByRole("button", { name: "生成想定并进入聊天" });
+    const handoffButton = screen.getByRole("button", { name: "一键生成想定" });
     await waitFor(() => expect(handoffButton).toBeEnabled());
     fireEvent.click(handoffButton);
+    expect(await screen.findByRole("region", { name: "想定产物工作区" })).toHaveTextContent("websocket:scenario-chat");
+    expect(window.location.hash).toBe(`#/planning/${id}`);
+    expect(container.querySelector("main .invisible")).toBeInTheDocument();
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+    expect(createChatSpy).not.toHaveBeenCalled();
+    expect(newChatSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "继续聊天 / 补充要求" }));
     expect(await screen.findByText("首轮离线错误：需要修改参数")).toBeInTheDocument();
     expect(window.location.hash).toBe("#/chat/websocket%3Ascenario-chat");
     expect(container.querySelector("main .invisible")).not.toBeInTheDocument();
@@ -444,7 +510,7 @@ describe("App layout", () => {
       "aria-current",
       "page",
     );
-    expect(document.title).toBe("Skills · nanobot");
+    expect(document.title).toBe("Skills · ScenClaw");
 
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
     expect(await screen.findByText(HERO_GREETING_PATTERN)).toBeInTheDocument();
@@ -1006,7 +1072,7 @@ describe("App layout", () => {
     render(<App />);
 
     await waitFor(() => expect(connectSpy).toHaveBeenCalled());
-    await waitFor(() => expect(document.title).toBe("Active after reload · nanobot"));
+    await waitFor(() => expect(document.title).toBe("Active after reload · ScenClaw"));
     const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
     expect(
       within(sidebar).getByRole("button", { name: /^Active after reload$/ }),
@@ -1248,7 +1314,7 @@ describe("App layout", () => {
     fireEvent.click(within(sidebar).getByRole("button", { name: "Settings" }));
 
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
-    expect(document.title).toBe("Settings · nanobot");
+    expect(document.title).toBe("Settings · ScenClaw");
     expect(screen.getByTestId("overview-logo-openai")).toBeInTheDocument();
     expect(screen.getByTestId("overview-logo-brave")).toBeInTheDocument();
     expect(screen.getByTestId("overview-logo-openrouter")).toBeInTheDocument();
@@ -1432,7 +1498,7 @@ describe("App layout", () => {
       "aria-current",
       "page",
     );
-    expect(document.title).toBe("Apps · nanobot");
+    expect(document.title).toBe("Apps · ScenClaw");
   });
 
   it("returns from settings to the blank start page when no session was active", async () => {
@@ -1570,13 +1636,13 @@ describe("App layout", () => {
     await waitFor(() => expect(connectSpy).toHaveBeenCalled());
     const sidebar = screen.getByRole("navigation", { name: "Sidebar navigation" });
     fireEvent.click(within(sidebar).getByRole("button", { name: "New chat" }));
-    await waitFor(() => expect(document.title).toBe("nanobot"));
+    await waitFor(() => expect(document.title).toBe("ScenClaw"));
 
     fireEvent.click(within(sidebar).getByRole("button", { name: "Settings" }));
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Back to chat" }));
 
-    await waitFor(() => expect(document.title).toBe("nanobot"));
+    await waitFor(() => expect(document.title).toBe("ScenClaw"));
     expect(screen.getByText(HERO_GREETING_PATTERN)).toBeInTheDocument();
   });
 

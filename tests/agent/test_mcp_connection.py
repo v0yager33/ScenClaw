@@ -9,10 +9,10 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from anyio import CancelScope
 from mcp import types as mcp_types
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData
-
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.tools import mcp as mcp_runtime
 from nanobot.agent.tools.base import Tool
@@ -54,6 +54,23 @@ def _make_loop(tmp_path, *, mcp_servers: dict | None = None) -> AgentLoop:
         model="test-model",
         mcp_servers=mcp_servers or {"test": object()},
     )
+
+
+@pytest.mark.asyncio
+async def test_close_mcp_unwinds_nested_transport_scopes_in_reverse_order(tmp_path):
+    loop = _make_loop(tmp_path)
+    closed = []
+    for name in ("handbook", "runtime"):
+        stack = AsyncExitStack()
+        await stack.__aenter__()
+        stack.enter_context(CancelScope())
+        stack.callback(closed.append, name)
+        loop._mcp_stacks[name] = stack
+
+    await loop.close_mcp()
+
+    assert closed == ["runtime", "handbook"]
+    assert loop._mcp_stacks == {}
 
 
 @pytest.mark.asyncio

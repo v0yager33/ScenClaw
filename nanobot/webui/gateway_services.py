@@ -8,9 +8,11 @@ from typing import Any, Callable
 
 from loguru import logger as default_logger
 
-from nanobot.config.schema import PlanningConfig
+from nanobot.config.loader import load_config
+from nanobot.config.schema import Config, PlanningConfig
 from nanobot.webui.gateway_tokens import GatewayTokenStore
 from nanobot.webui.media_gateway import WebUIMediaGateway
+from nanobot.webui.planning_embedded import EmbeddedPlanningClient
 from nanobot.webui.planning_ws import PlanningGateway
 from nanobot.webui.transcript import WebUITranscriptRecorder
 from nanobot.webui.workspaces import WebUIWorkspaceController
@@ -48,6 +50,7 @@ def build_gateway_services(
     cron_pending_job_ids: Callable[[str], set[str]] | None = None,
     logger: Any = default_logger,
     planning_config: PlanningConfig | None = None,
+    root_config: Config | None = None,
 ) -> GatewayServices:
     tokens = GatewayTokenStore()
     media = WebUIMediaGateway(
@@ -77,6 +80,15 @@ def build_gateway_services(
         cron_pending_job_ids=cron_pending_job_ids,
         log=logger,
     )
+    planning_settings = planning_config or (root_config.planning if root_config else PlanningConfig())
+    planning_client = None
+    if planning_settings.backend == "embedded":
+        # Transport config is WebSocketConfig, not the total provider/model Config.
+        # Normal composition loads the current total config in memory only.
+        planning_client = EmbeddedPlanningClient(
+            planning_settings, workspace_path=workspace_path,
+            config_loader=(lambda: root_config) if root_config is not None else load_config,
+        )
     return GatewayServices(
         http=http,
         tokens=tokens,
@@ -86,5 +98,5 @@ def build_gateway_services(
         session_manager=session_manager,
         cron_service=cron_service,
         cron_pending_job_ids=cron_pending_job_ids,
-        planning=PlanningGateway(planning_config or PlanningConfig()),
+        planning=PlanningGateway(planning_settings, client=planning_client),
     )

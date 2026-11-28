@@ -148,6 +148,15 @@ export function Sidebar(props: SidebarProps) {
           shortcut={newChatShortcut}
           ariaKeyShortcuts="Meta+Shift+O Control+Shift+O"
         />
+        {props.onOpenPlanning && (
+          <SidebarActionButton
+            collapsed={collapsed}
+            label="任务规划"
+            onClick={props.onOpenPlanning}
+            active={props.activeUtility === "planning"}
+            icon={<ClipboardList className="h-4 w-4" />}
+          />
+        )}
         <SidebarActionButton
           collapsed={collapsed}
           label={t("sidebar.searchAria")}
@@ -168,15 +177,6 @@ export function Sidebar(props: SidebarProps) {
           active={props.activeUtility === "skills"}
           icon={<Brain className="h-4 w-4" />}
         />
-        {props.onOpenPlanning && (
-          <SidebarActionButton
-            collapsed={collapsed}
-            label="任务规划"
-            onClick={props.onOpenPlanning}
-            active={props.activeUtility === "planning"}
-            icon={<ClipboardList className="h-4 w-4" />}
-          />
-        )}
         {props.archivedCount ? (
           <SidebarActionButton
             collapsed={collapsed}

@@ -581,6 +581,240 @@ def test_formal_tool_exposes_codegen_options_but_not_a_host_executable() -> None
     for name in ("runtime_validate", "max_codegen_steps", "runtime_timeout_s", "acceptance_json"):
         assert name in properties
     assert not {"mission_exe", "executable", "exec_tool", "AFSIM_MISSION_EXE"} & properties.keys()
+    assert properties["codegen_strategy"]["enum"] == ["react", "self-ask", "step-back", "verify", "breadth"]
+    assert properties["codegen_profile"]["enum"] == ["single_file_noncombat"]
+
+
+NONCOMBAT_CODE = AFSIM_CODE.split("execute at_time", 1)[0]
+
+
+def _review(code: str, *, first_status: str = "pass") -> dict:
+    return _action("review", artifact_hash=hashlib.sha256(code.encode()).hexdigest(), findings=[
+        {"id": "c1", "status": first_status, "evidence": "The written source declares 10 seconds"},
+        {"id": "c2", "status": "pass", "evidence": "Observed the requested geometry sensor"},
+    ])
+
+
+@pytest.mark.parametrize(("strategy", "steps", "phases"), [
+    ("self-ask", [_action("decompose", questions=["How long?", "What output?"]),
+                  _action("answer", answer="10 seconds"), _action("answer", answer="Track events"),
+                  _write(NONCOMBAT_CODE)], ["decompose", "answer", "answer", "synthesize"]),
+    ("step-back", [_action("abstract", principles=["Preserve exact duration", "Require event evidence"]),
+                   _write(NONCOMBAT_CODE)], ["abstract", "act"]),
+    ("verify", [_action("checklist", checks=["Duration", "Geometry"]), _write(NONCOMBAT_CODE),
+                _review(NONCOMBAT_CODE)], ["checklist", "author", "review"]),
+    ("breadth", [_write(NONCOMBAT_CODE), _write(NONCOMBAT_CODE + "\n# independent draft\n")],
+     ["draft_1", "draft_2"]),
+])
+async def test_direct_tool_executes_each_new_strategy_without_ir_or_compiler(
+    codegen_module, tmp_path, monkeypatch, strategy, steps, phases,
+):
+    forbidden = _forbid_compiler(monkeypatch, codegen_module)
+    ir_extract = Mock(side_effect=AssertionError("Direct codegen cannot extract IR"))
+    monkeypatch.setattr(codegen_module, "extract_scenario_ir", ir_extract)
+    model = ScriptedModel(steps)
+    monkeypatch.setattr(planner_module, "_make_llm", lambda _: model)
+    result = json.loads(await NLToAfsimTool().execute(
+        request=REQUEST, generation_mode="llm_direct", codegen_strategy=strategy,
+        output_path=str(tmp_path), duration_s=10, max_codegen_steps=len(steps),
+        acceptance_json=json.dumps(_acceptance()),
+    ))
+    assert result["success"] and not result["runtime_verified"], result
+    assert result["scenario_ir"] is None and not result["compiler_used"] and not result["rag_used"]
+    assert result["codegen_strategy"] == strategy and result["llm_calls"] == len(steps)
+    assert [row["phase"] for row in result["trace"] if row["actor"] == "model"] == phases
+    assert any(row["actor"] == "host" and row["action"] == "validate_static" for row in result["trace"])
+    assert not any(row["action"] == "run_runtime" for row in result["trace"])
+    _artifact(result, NONCOMBAT_CODE, tmp_path)
+    ir_extract.assert_not_called()
+    for spy in forbidden:
+        spy.assert_not_called()
+    states = [json.loads(call["messages"][-1]["content"])["state"] for call in model.calls]
+    if strategy == "self-ask":
+        assert states[1]["active_question"] == "How long?"
+        assert states[2]["notes"]["answers"] == ["10 seconds"]
+        assert states[3]["notes"]["answers"] == ["10 seconds", "Track events"]
+    elif strategy == "step-back":
+        assert states[1]["notes"]["principles"] == ["Preserve exact duration", "Require event evidence"]
+    elif strategy == "verify":
+        assert result["reviewed_artifact_hash"] == result["artifact_hash"]
+    else:
+        assert states[1]["code"] == "" and states[1]["recent_observations"] == []
+        assert result["versions"] == 2
+
+
+@pytest.mark.parametrize(("mode", "strategy", "reason"), [
+    ("ir_compile", "verify", "codegen_strategy requires llm_direct"),
+    ("llm_from_ir", "breadth", "codegen_strategy requires llm_direct"),
+    ("llm_direct", "unknown", "unknown_codegen_strategy"),
+])
+async def test_strategy_rejected_before_authoring(tmp_path, monkeypatch, mode, strategy, reason):
+    factory = Mock(side_effect=AssertionError("Rejected argument must not start a model call"))
+    monkeypatch.setattr(planner_module, "_make_llm", factory)
+    result = json.loads(await NLToAfsimTool().execute(
+        request=REQUEST, generation_mode=mode, codegen_strategy=strategy, output_path=str(tmp_path),
+    ))
+    assert result == {"success": False, "reason": reason}
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "profile", "reason"), [
+    ("ir_compile", "single_file_noncombat", "codegen_profile requires llm_direct"),
+    ("llm_from_ir", "single_file_noncombat", "codegen_profile requires llm_direct"),
+    ("llm_direct", "other", "unknown_codegen_profile"),
+])
+async def test_profile_is_only_for_direct_authoring(tmp_path, monkeypatch, mode, profile, reason):
+    factory = Mock(side_effect=AssertionError("Invalid profile must not start a model"))
+    monkeypatch.setattr(planner_module, "_make_llm", factory)
+    result = json.loads(await NLToAfsimTool().execute(
+        request=REQUEST, generation_mode=mode, codegen_profile=profile, output_path=str(tmp_path),
+    ))
+    assert result == {"success": False, "reason": reason}
+    factory.assert_not_called()
+
+
+async def test_direct_react_noncombat_profile_blocks_invalid_source_and_revalidates(
+    codegen_module, tmp_path, monkeypatch,
+):
+    malformed = NONCOMBAT_CODE.replace("end_time 10 s", "end_time 10 s extra_token", 1)
+    model = ScriptedModel([
+        _write(malformed), _action("validate_static"), _action("run_runtime"),
+        _patch("end_time 10 s extra_token", "end_time 10 s"),
+        _action("validate_static"), _action("run_runtime"), _action("finish"),
+    ])
+
+    def runtime(self, folder, code, acceptance):
+        assert code == NONCOMBAT_CODE
+        return {"ok": True, "exit_code": 0}
+
+    mission = Mock(side_effect=runtime)
+    monkeypatch.setattr(codegen_module.AfsimCodeReAct, "_runtime", lambda self, *args: mission(self, *args))
+    monkeypatch.setattr(planner_module, "_make_llm", lambda _: model)
+    monkeypatch.setenv("AFSIM_MISSION_EXE", "sentinel-set-by-host")
+    result = json.loads(await NLToAfsimTool().execute(
+        request=REQUEST, generation_mode="llm_direct", codegen_profile="single_file_noncombat",
+        output_path=str(tmp_path), duration_s=10, runtime_validate=True,
+        acceptance_json=json.dumps(_acceptance()), max_codegen_steps=7,
+    ))
+    assert result["success"] and result["runtime_verified"], result
+    assert result["codegen_strategy"] == "react" and result["authoring_profile"] == "single_file_noncombat"
+    assert result["skill_context"] is None
+    assert all(row["actor"] == "model" and row["phase"] == "act" for row in result["trace"])
+    assert "invalid end_time arguments" in result["trace"][1]["observation"]["errors"][0]
+    assert not result["trace"][2]["observation"]["ok"]
+    assert "You author single-file, non-combat" in model.calls[0]["messages"][0]["content"]
+    mission.assert_called_once()
+    _artifact(result, NONCOMBAT_CODE, tmp_path)
+
+
+def test_verify_requires_fresh_review_even_if_both_versions_pass_host_checks(codegen_module, tmp_path):
+    updated = NONCOMBAT_CODE.replace("10 s", "10 sec", 1)
+    result, _ = _run(codegen_module, tmp_path, [
+        _action("finish"),  # The checklist phase cannot be skipped.
+        _action("checklist", checks=["Duration", "Geometry"]), _write(NONCOMBAT_CODE),
+        _review(NONCOMBAT_CODE, first_status="unknown"), _patch("10 s", "10 sec"),
+        _review(NONCOMBAT_CODE), _review(updated),
+    ], strategy="verify")
+    assert result["success"] and result["versions"] == 2
+    assert result["reviewed_artifact_hash"] == result["artifact_hash"]
+    assert [row["observation"]["ok"] for row in result["trace"] if row["action"] == "review"] == [False, False, True]
+    _artifact(result, updated, tmp_path)
+
+
+def test_breadth_uses_real_observation_order_and_candidate_isolation(codegen_module, tmp_path, monkeypatch):
+    second = NONCOMBAT_CODE + "\n# second draft\n"
+    seen = []
+
+    def runtime(self, folder, code, acceptance):
+        assert (folder / "scenario.txt").read_bytes() == code.encode()
+        seen.append((folder, code))
+        return {"ok": code == NONCOMBAT_CODE, "exit_code": int(code != NONCOMBAT_CODE)}
+
+    monkeypatch.setattr(codegen_module.AfsimCodeReAct, "_runtime", runtime)
+    result, _ = _run(codegen_module, tmp_path, [_write(NONCOMBAT_CODE), _write(second)],
+                     strategy="breadth", runtime_validate=True)
+    assert result["success"] and result["runtime_verified"]
+    assert [code for _, code in seen] == [NONCOMBAT_CODE, second]
+    assert len({folder for folder, _ in seen}) == 2
+    selection = next(row["observation"] for row in result["trace"] if row["action"] == "select_branch")
+    assert selection["selected_version"] == 1
+    assert selection["candidates"][1]["runtime_ok"] is False
+    assert result["runtime_artifact_hash"] == result["artifact_hash"]
+    _artifact(result, NONCOMBAT_CODE, tmp_path)
+
+
+def test_breadth_cannot_finish_without_two_distinct_drafts(codegen_module, tmp_path):
+    result, _ = _run(codegen_module, tmp_path, [_write(NONCOMBAT_CODE), _write(NONCOMBAT_CODE)], strategy="breadth")
+    assert result["static"]["ok"] and result["versions"] == 1
+    assert not result["success"] and result["termination_reason"] == "max_steps"
+    assert "duplicates" in result["trace"][-1]["observation"]["error"]
+    assert not any(row["action"] == "finish" for row in result["trace"])
+
+
+@pytest.mark.parametrize("failed_report", ["static.json", "runtime.json"])
+def test_failed_evidence_write_does_not_commit_verification(codegen_module, tmp_path, monkeypatch, failed_report):
+    json_writer = codegen_module._json
+
+    def write(path, data):
+        if path.name == failed_report:
+            raise OSError("synthetic write failure")
+        json_writer(path, data)
+
+    monkeypatch.setattr(codegen_module, "_json", write)
+    runtime = Mock(return_value={"ok": True, "exit_code": 0})
+    monkeypatch.setattr(codegen_module.AfsimCodeReAct, "_runtime", runtime)
+    result, _ = _run(codegen_module, tmp_path, [
+        _action("abstract", principles=["Preserve geometry", "Check duration"]), _write(NONCOMBAT_CODE),
+    ], strategy="step-back", runtime_validate=True)
+    assert not result["success"] and not result["runtime_verified"]
+    assert result["runtime_artifact_hash"] is None
+    if failed_report == "static.json":
+        runtime.assert_not_called()
+        assert result["validated_artifact_hash"] is None
+    else:
+        runtime.assert_called_once()
+        assert result["validated_artifact_hash"] == result["artifact_hash"]
+
+
+def test_runtime_diagnostics_drive_model_repair_and_new_validation(codegen_module, tmp_path, monkeypatch):
+    updated = NONCOMBAT_CODE.replace("10 s", "10 sec", 1)
+    observed = []
+
+    def runtime(self, folder, code, acceptance):
+        observed.append(folder)
+        if code == updated:
+            return {"ok": True, "exit_code": 0}
+        return {"ok": False, "exit_code": 1, "faults": ["synthetic failure for first revision"],
+                "acceptance_errors": ["events missing"],
+                "log_excerpt": "startup banner\n***** ERROR: bad syntax\n'scenario.txt', line 2\n"}
+
+    monkeypatch.setattr(codegen_module.AfsimCodeReAct, "_runtime", runtime)
+    result, model = _run(codegen_module, tmp_path, [
+        _action("abstract", principles=["Preserve geometry", "Check duration"]),
+        _write(NONCOMBAT_CODE), _patch("10 s", "10 sec"),
+    ], strategy="step-back", runtime_validate=True)
+    assert result["success"] and result["runtime_verified"]
+    assert len(observed) == 2 and observed[0] != observed[1]
+    repair = json.loads(model.calls[-1]["messages"][-1]["content"])["state"]
+    assert repair["phase"] == "repair" and repair["runtime"]["faults"] == ["synthetic failure for first revision"]
+    assert repair["runtime"]["first_diagnostic"] == "***** ERROR: bad syntax\n'scenario.txt', line 2"
+    assert "log_excerpt" not in repair["runtime"] and "acceptance_errors" not in repair["runtime"]
+    first = next(row["observation"] for row in result["trace"] if row["action"] == "run_runtime")
+    assert first["acceptance_errors"] == ["events missing"] and "startup banner" in first["log_excerpt"]
+    assert repair["runtime_artifact_hash"] is None
+    assert result["runtime_artifact_hash"] == result["artifact_hash"]
+    _artifact(result, updated, tmp_path)
+
+
+def test_new_strategy_cannot_run_outside_its_profile(codegen_module, tmp_path, monkeypatch):
+    runtime = Mock(side_effect=AssertionError("Profile violation must not reach runtime"))
+    monkeypatch.setattr(codegen_module.AfsimCodeReAct, "_runtime", runtime)
+    result, _ = _run(codegen_module, tmp_path, [
+        _action("abstract", principles=["Check geometry", "Check duration"]), _write(AFSIM_CODE),
+    ], strategy="step-back", runtime_validate=True)
+    assert not result["success"] and not result["runtime_verified"]
+    assert any("outside the non-combat profile" in item for item in result["static"]["errors"])
+    runtime.assert_not_called()
 
 
 async def test_default_mode_preserves_existing_ir_compile_fixture(
